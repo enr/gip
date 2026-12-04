@@ -173,3 +173,53 @@ func TestIsAuthError(t *testing.T) {
 		t.Error("a missing repository is not an authentication error")
 	}
 }
+
+func TestCheckDisabledLocalWork(t *testing.T) {
+	f := newCheckFixture(t)
+	root := f.root
+	work := filepath.Join(root, "frozen")
+	runGit(t, root, "clone", "-q", f.origin, work)
+	runGit(t, work, "commit", "-q", "--allow-empty", "-m", "local")
+	if err := os.WriteFile(filepath.Join(work, "notes.txt"), []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	f.writeConfig(t,
+		checkConfigEntry("good", f.repo, f.origin, ""),
+		checkConfigEntry("frozen", work, f.origin, "  disabled: true\n  tags: [old]\n"),
+		checkConfigEntry("cleanoff", f.clone, f.origin, "  disabled: true\n"),
+		checkConfigEntry("missingoff", filepath.Join(root, "missing"), f.origin, "  disabled: true\n"),
+		checkConfigEntry("notgitoff", f.notGit, f.origin, "  disabled: true\n"))
+
+	out, err := exec.Command(f.bin, "-f", f.cfg, "--json", "check").Output()
+	if err != nil {
+		t.Fatalf("local work in a disabled project is a warning, not an error: %v\n%s", err, out)
+	}
+	assertDisabledLocalWorkJSON(t, out)
+
+	out, err = exec.Command(f.bin, "-f", f.cfg, "--strict", "check", "--tag", "old").CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "frozen (disabled)") || !strings.Contains(string(out), "[ERR]  disabled project with local work") ||
+		!strings.Contains(string(out), "(--strict)") {
+		t.Fatalf("expected exit status 1 and the --strict error in the text report: %v\n%s", err, out)
+	}
+}
+
+// assertDisabledLocalWorkJSON verifies that only the enabled project and the
+// disabled one holding local work are reported.
+func assertDisabledLocalWorkJSON(t *testing.T, out []byte) {
+	t.Helper()
+	var res checkOutputJSON
+	if jerr := json.Unmarshal(out, &res); jerr != nil {
+		t.Fatalf("invalid JSON: %v\n%s", jerr, out)
+	}
+	if len(res.Projects) != 2 || res.Projects[0].Name != "good" || res.Projects[1].Name != "frozen" {
+		t.Fatalf("expected good and frozen only, got %+v", res.Projects)
+	}
+	frozen := res.Projects[1]
+	if !frozen.Disabled || res.Projects[0].Disabled {
+		t.Errorf("disabled flag wrong: %+v", res.Projects)
+	}
+	assertCheckIssue(t, frozen, "warning", "disabled project with local work: uncommitted changes, main has 1 commit not pushed")
+	if res.Summary.Total != 2 || res.Summary.OK != 1 || res.Summary.Warnings != 1 {
+		t.Errorf("unexpected summary %+v", res.Summary)
+	}
+}

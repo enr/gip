@@ -56,7 +56,7 @@ The config file is a list of project entries in YAML or JSON. Each entry describ
 | `pull_policy` | no | `never` — always skip this project for `pull` and `fetch`. `always` — clone via `git clone` if `local_path` does not exist. Omit for default behaviour: operate only on already-present directories. Values are case-insensitive. |
 | `branches` | no | Extra local branches reported by `status` and fast-forwarded by `pull` (see [Extra branches](#extra-branches)). |
 | `tags` | no | List of free-form labels. Used by `--tag` filtering (see [Tag filtering](#tag-filtering)). |
-| `disabled` | no | `true` excludes the project from every command; `gip list --all` still shows it, marked `(disabled)`. Default `false`. |
+| `disabled` | no | `true` excludes the project from every command; `gip list --all` still shows it, marked `(disabled)`, and `gip check` warns when it holds local work (uncommitted changes, stash, commits not pushed). Use it for repositories kept only for reference. Default `false`. |
 
 A project's directory counts as present when it contains a `.git` entry; otherwise it is reported as missing (`(missing)` in tables, skipped by commands).
 

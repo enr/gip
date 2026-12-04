@@ -35,6 +35,8 @@ var commandCheck = cli.Command{
 local_path exists and is a git repository, one of its remotes points to
 "repository", no two projects share a directory, the checked-out branch and
 the extra "branches" exist and track an upstream.
+Disabled projects are only looked at for local work (uncommitted changes,
+stash, commits not pushed) and listed when they have some.
 With --remote the repositories are also contacted ("git ls-remote").
 Exits with status 1 when an error is found; warnings do not change it.`,
 	Action:       doCheck,
@@ -56,10 +58,11 @@ type checkIssue struct {
 
 // checkEntry is the outcome of one project; index keeps the configuration order.
 type checkEntry struct {
-	index  int
-	name   string
-	path   string
-	issues []checkIssue
+	index    int
+	name     string
+	path     string
+	disabled bool
+	issues   []checkIssue
 }
 
 func (e *checkEntry) errorf(format string, args ...interface{}) {
@@ -99,25 +102,53 @@ func (e checkEntry) status() string {
 	return "ok"
 }
 
-// checkProjects loads the enabled projects selected by --tag and maps every
-// enabled project's local_path to the projects using it: shared directories
-// are looked for among all of them, not only the selected ones.
-func checkProjects(c *cli.Context) ([]gipProject, []string, map[string][]string, error) {
+// localWorkf reports local work in a disabled project: a warning, or an
+// error with --strict.
+func (e *checkEntry) localWorkf(format string, args ...interface{}) {
+	if strictMode {
+		e.errorf(format+" (--strict)", args...)
+		return
+	}
+	e.warnf(format, args...)
+}
+
+// checkSelection is what check looks at: the enabled and the disabled
+// projects selected by --tag, and every enabled project's local_path mapped
+// to the projects using it (shared directories are looked for among all
+// enabled projects, not only the selected ones).
+type checkSelection struct {
+	enabled, disabled []gipProject
+	warnings          []string
+	sharedPaths       map[string][]string
+}
+
+func checkProjects(c *cli.Context) (checkSelection, error) {
 	configurationFile, err := configurationFilePath(c)
 	if err != nil {
-		return nil, nil, nil, configurationError(c, err)
+		return checkSelection{}, configurationError(c, err)
 	}
 	projects, warnings, err := projectsList(configurationFile)
 	if err != nil {
-		return nil, nil, nil, usageErrorf("gip: %v", err)
+		return checkSelection{}, usageErrorf("gip: %v", err)
 	}
-	projects = filterDisabled(projects)
-	sharedPaths := projectsByPath(projects)
-	return filterByTag(projects, tagFilterValue(c)), warnings, sharedPaths, nil
+	enabled := filterDisabled(projects)
+	var disabled []gipProject
+	for _, p := range projects {
+		if p.Disabled {
+			disabled = append(disabled, p)
+		}
+	}
+	tags := tagFilterValue(c)
+	return checkSelection{
+		enabled:     filterByTag(enabled, tags),
+		disabled:    filterByTag(disabled, tags),
+		warnings:    warnings,
+		sharedPaths: projectsByPath(enabled),
+	}, nil
 }
 
 func doCheck(c *cli.Context) error {
-	projects, warnings, sharedPaths, err := checkProjects(c)
+	sel, err := checkProjects(c)
 	if err != nil {
 		return err
 	}
@@ -125,7 +156,7 @@ func doCheck(c *cli.Context) error {
 	if err != nil {
 		return usageErrorf("%v", err)
 	}
-	t := newTracker(len(projects))
+	t := newTracker(len(sel.enabled) + len(sel.disabled))
 	git, err := core.NewGit(ui, core.WithSharedOutput(t.sharedOutput()))
 	if err != nil {
 		return gitUnavailable(err)
@@ -133,24 +164,23 @@ func doCheck(c *cli.Context) error {
 	remote := c.Bool("remote")
 
 	var entriesMu sync.Mutex
-	entries := make([]checkEntry, 0, len(projects))
+	entries := make([]checkEntry, 0, len(sel.enabled)+len(sel.disabled))
 	sem := make(chan struct{}, jobs)
 	var wg sync.WaitGroup
-	for i, project := range projects {
-		i, project := i, project
+	run := func(index int, project gipProject, check func() checkEntry) {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			e := checkProject(c, git, t, project, remote)
-			e.index = i
-			if others := sharedPaths[e.path]; e.path != "" && len(others) > 1 {
-				e.errorf("local_path shared with %s", strings.Join(without(others, project.Name), ", "))
+			e := check()
+			e.index = index
+			// A disabled project is reported only when it holds local work.
+			if !e.disabled || len(e.issues) > 0 {
+				entriesMu.Lock()
+				entries = append(entries, e)
+				entriesMu.Unlock()
 			}
-			entriesMu.Lock()
-			entries = append(entries, e)
-			entriesMu.Unlock()
 			status := opOK
 			if e.has(checkError) {
 				status = opError
@@ -158,13 +188,27 @@ func doCheck(c *cli.Context) error {
 			t.record(opResult{project: project.Name, localPath: e.path, status: status})
 		}()
 	}
+	for i, project := range sel.enabled {
+		project := project
+		run(i, project, func() checkEntry {
+			e := checkProject(c, git, t, project, remote)
+			if others := sel.sharedPaths[e.path]; e.path != "" && len(others) > 1 {
+				e.errorf("local_path shared with %s", strings.Join(without(others, project.Name), ", "))
+			}
+			return e
+		})
+	}
+	for i, project := range sel.disabled {
+		project := project
+		run(len(sel.enabled)+i, project, func() checkEntry { return checkDisabledProject(c, git, t, project) })
+	}
 	wg.Wait()
 	sort.Slice(entries, func(a, b int) bool { return entries[a].index < entries[b].index })
 
 	if jsonMode {
-		printCheckJSON(entries, warnings, t)
+		printCheckJSON(entries, sel.warnings, t)
 	} else {
-		printCheckReport(entries, warnings, t)
+		printCheckReport(entries, sel.warnings, t)
 	}
 	return buildError(checkErrors(entries))
 }
@@ -212,6 +256,57 @@ func checkProject(c *cli.Context, git *core.GitCommands, t *tracker, project gip
 	checkRemotes(ctx, git, project, &e)
 	checkBranches(ctx, git, project, &e)
 	return e
+}
+
+// checkDisabledProject looks for local work in a disabled project, the only
+// check made on it: gip does not touch disabled projects, so changes there
+// can be forgotten. A missing directory or an unreadable repository is not
+// reported (disabled projects are often not cloned on every machine).
+func checkDisabledProject(c *cli.Context, git *core.GitCommands, t *tracker, project gipProject) checkEntry {
+	e := checkEntry{name: project.Name, disabled: true}
+	line, err := project.resolvedPath()
+	if err != nil {
+		return e
+	}
+	e.path = filepath.Clean(line)
+	if !isProjectDir(e.path) {
+		return e
+	}
+	if noopMode {
+		t.printNoop("%s → check local changes, disabled  (in %s)", project.Name, e.path)
+		return e
+	}
+	ctx, cancel := opContext(c)
+	defer cancel()
+	st, err := readRepoState(ctx, git, e.path)
+	if err != nil {
+		return e
+	}
+	var work []string
+	if st.dirty.IsDirty() {
+		work = append(work, "uncommitted changes")
+	}
+	if st.dirty.Stashed {
+		work = append(work, "stash entries")
+	}
+	if st.sync.Ahead > 0 {
+		work = append(work, fmt.Sprintf("%s has %s not pushed", st.sync.Branch, plural(st.sync.Ahead, "commit")))
+	}
+	if st.sync.SyncLabel() == core.SyncLocalOnly {
+		work = append(work, fmt.Sprintf("branch %s was never pushed", st.sync.Branch))
+	}
+	if len(work) > 0 {
+		e.localWorkf("disabled project with local work: %s", strings.Join(work, ", "))
+	}
+	return e
+}
+
+// plural returns "1 commit", "2 commits".
+func plural(n int, word string) string {
+	if n == 1 {
+		return "1 " + word
+	}
+	return fmt.Sprintf("%d %ss", n, word)
 }
 
 // checkReachable contacts project.Repository with "git ls-remote".
@@ -445,7 +540,11 @@ func printCheckReport(entries []checkEntry, warnings []string, t *tracker) {
 		if quietMode || len(e.issues) == 0 {
 			continue
 		}
-		fmt.Fprintf(os.Stdout, "%s  %s\n", e.name, t.applyStyle(styleDivider, cell(e.path)))
+		name := e.name
+		if e.disabled {
+			name += " (disabled)"
+		}
+		fmt.Fprintf(os.Stdout, "%s  %s\n", name, t.applyStyle(styleDivider, cell(e.path)))
 		for _, i := range e.issues {
 			mark := t.applyStyle(styleSkip, "[WARN]")
 			if i.Severity == checkError {
@@ -468,6 +567,7 @@ type checkProjectJSON struct {
 	Name      string       `json:"name"`
 	LocalPath string       `json:"local_path"`
 	Status    string       `json:"status"`
+	Disabled  bool         `json:"disabled,omitempty"`
 	Issues    []checkIssue `json:"issues"`
 }
 
@@ -501,7 +601,7 @@ func printCheckJSON(entries []checkEntry, warnings []string, t *tracker) {
 		out.Warnings = []string{}
 	}
 	for _, e := range entries {
-		p := checkProjectJSON{Name: e.name, LocalPath: e.path, Status: e.status(), Issues: e.issues}
+		p := checkProjectJSON{Name: e.name, LocalPath: e.path, Status: e.status(), Disabled: e.disabled, Issues: e.issues}
 		if p.Issues == nil {
 			p.Issues = []checkIssue{}
 		}

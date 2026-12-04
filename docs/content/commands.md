@@ -18,7 +18,7 @@ weight: 3
 | [`init`](#init) | | Generate a configuration file from existing clones |
 | [`completion`](#completion) | | Shell completion script |
 
-Projects with `disabled: true` are excluded from every command (`list --all` shows them). See [Flags & Output](/gip/flags/) for the flags shared by all commands.
+Projects with `disabled: true` are excluded from every command: gip never pulls, fetches, clones or runs commands in them. `list --all` shows them, and [`check`](#check) reports the ones holding local work. See [Flags & Output](/gip/flags/) for the flags shared by all commands.
 
 ## status / statusfull
 
@@ -374,12 +374,20 @@ OK: 36   Errors: 1   Warnings: 1   Duration: 0.1s
 | Detached HEAD, or checked-out branch without upstream | warning |
 | A branch listed in `branches` does not exist locally or has no upstream | warning |
 | `repository` needs credentials gip cannot provide (`--remote` only) | warning |
+| Disabled project with local work: uncommitted changes (untracked files included), stash entries, commits not pushed on the checked-out branch, or a checked-out branch never pushed | warning (error with `--strict`) |
+
+Disabled projects get only the last check: gip does not touch them, so work left there is easy to forget. They appear in the report, marked `(disabled)`, only when they hold local work; a missing directory or a path that is not a git repository is not reported, since disabled projects are often not cloned on every machine.
+
+```
+old-site (disabled)  /home/me/Projects/old-site
+  [WARN] disabled project with local work: uncommitted changes, main has 2 commits not pushed
+```
 
 Remote URLs are compared ignoring protocol, user, port, case and a trailing `.git` or `/`: `https://github.com/me/gip` and `git@github.com:me/gip.git` name the same repository. Any remote may match, not only `origin`. Problems found while reading the configuration (see [Configuration](/gip/configuration/)) are printed as warnings before the report.
 
 With `--remote` each repository is contacted with `git ls-remote` (network access, no change). A request for credentials is reported as a warning: hosts answer a missing private repository the same way, so its existence cannot be told.
 
-gip exits with status 1 when at least one error is found; warnings do not change the exit status. With `--strict` a missing directory or extra branch is an error instead of a warning, so `gip --strict check` fails on any configured path that does not exist.
+gip exits with status 1 when at least one error is found; warnings do not change the exit status. With `--strict` a missing directory or extra branch, and local work in a disabled project, are errors instead of warnings, so `gip --strict check` fails on any configured path that does not exist.
 
 | Flag | Description |
 |------|-------------|
@@ -394,7 +402,7 @@ gip check --remote -j 8 -t 30
 gip --json check | jq '.projects[] | select(.status != "ok")'
 ```
 
-With `--json` the envelope has `schema_version`, `command`, `timestamp`, `projects[]` (`name`, `local_path`, `status`: `ok`/`warning`/`error`, `issues[]` with `severity` and `message`), `summary` (`total`, `ok`, `errors`, `warnings`, `duration_ms`) and `warnings[]` (configuration warnings). With `--quiet` only the summary line is printed.
+With `--json` the envelope has `schema_version`, `command`, `timestamp`, `projects[]` (`name`, `local_path`, `status`: `ok`/`warning`/`error`, `disabled`: `true` for a disabled project, `issues[]` with `severity` and `message`), `summary` (`total`, `ok`, `errors`, `warnings`, `duration_ms`) and `warnings[]` (configuration warnings). With `--quiet` only the summary line is printed.
 
 ## init
 
