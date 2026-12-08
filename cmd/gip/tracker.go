@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -201,6 +202,7 @@ type tracker struct {
 	mu              sync.Mutex  // guards results slice
 	outMu           *sync.Mutex // serialises all terminal writes; shared with core output funcs
 	results         []opResult
+	out             io.Writer // summary, JSON and dry-run lines; os.Stdout outside tests
 	total           int
 	started         time.Time
 	tty             bool // stderr is a TTY: gates the progress bar
@@ -211,6 +213,7 @@ type tracker struct {
 func newTracker(total int) *tracker {
 	return &tracker{
 		outMu:    &sync.Mutex{},
+		out:      os.Stdout,
 		total:    total,
 		started:  time.Now(),
 		tty:      isTTY(os.Stderr),
@@ -221,7 +224,7 @@ func newTracker(total int) *tracker {
 // printNoop writes a dry-run line to stdout in a thread-safe way.
 func (t *tracker) printNoop(format string, args ...interface{}) {
 	t.outMu.Lock()
-	fmt.Fprintf(os.Stdout, "[DRY-RUN] "+format+"\n", args...)
+	fmt.Fprintf(t.out, "[DRY-RUN] "+format+"\n", args...)
 	t.outMu.Unlock()
 }
 
@@ -265,13 +268,7 @@ func (t *tracker) drawProgress(done, total int, name string) {
 	if !t.tty || total == 0 {
 		return
 	}
-	if done > total {
-		total = done
-	}
-	filled := done * 20 / total
-	pct := done * 100 / total
-	bar := strings.Repeat("█", filled) + strings.Repeat("░", 20-filled)
-	line := fmt.Sprintf("[%s] %d/%d (%d%%) — %s", bar, done, total, pct, name)
+	line := progressLine(done, total, name)
 	cols := len([]rune(line))
 	t.outMu.Lock()
 	padding := t.lastProgressLen - cols
@@ -281,6 +278,25 @@ func (t *tracker) drawProgress(done, total int, name string) {
 	fmt.Fprintf(os.Stderr, "\r%s%s", line, strings.Repeat(" ", padding))
 	t.lastProgressLen = cols
 	t.outMu.Unlock()
+}
+
+// progressBarWidth is the number of cells of the progress bar.
+const progressBarWidth = 20
+
+// progressLine renders the progress bar line, e.g.
+// "[█████░░░…] 1/4 (25%) — name". A done count above total is shown as
+// complete; a total of 0 gives an empty bar.
+func progressLine(done, total int, name string) string {
+	if done > total {
+		total = done
+	}
+	filled, pct := 0, 0
+	if total > 0 {
+		filled = done * progressBarWidth / total
+		pct = done * 100 / total
+	}
+	bar := strings.Repeat("█", filled) + strings.Repeat("░", progressBarWidth-filled)
+	return fmt.Sprintf("[%s] %d/%d (%d%%) — %s", bar, done, total, pct, name)
 }
 
 // clearProgressLocked erases the progress bar. outMu must already be held.
@@ -317,26 +333,26 @@ func (t *tracker) printSummary(errorsLast, showSkipped bool) {
 	okStr := t.styleIf(n.ok > 0, styleOK, fmt.Sprintf("OK: %d", n.ok))
 	errStr := t.styleIf(n.errors > 0, styleErr, fmt.Sprintf("Errors: %d", n.errors))
 	skipStr := t.styleIf(n.skipped > 0, styleSkip, fmt.Sprintf("Skipped: %d", n.skipped)) + n.skipDetail()
-	fmt.Fprintf(os.Stdout, "%s\n", t.applyStyle(styleDivider, "─────────────────────────────────────────"))
-	fmt.Fprintf(os.Stdout, "%s   %s   %s   Duration: %.1fs\n", okStr, errStr, skipStr, elapsed.Seconds())
+	fmt.Fprintf(t.out, "%s\n", t.applyStyle(styleDivider, "─────────────────────────────────────────"))
+	fmt.Fprintf(t.out, "%s   %s   %s   Duration: %.1fs\n", okStr, errStr, skipStr, elapsed.Seconds())
 	if noopMode {
-		fmt.Fprintf(os.Stdout, "DRY-RUN — no operations performed. Remove --noop to proceed.\n")
+		fmt.Fprintf(t.out, "DRY-RUN — no operations performed. Remove --noop to proceed.\n")
 	}
 	if !showSkipped && !quietMode {
 		for _, line := range skipNotes(skipEntries) {
-			fmt.Fprintf(os.Stdout, "%s\n", t.applyStyle(styleSkip, line))
+			fmt.Fprintf(t.out, "%s\n", t.applyStyle(styleSkip, line))
 		}
 	}
 	if errorsLast && len(errEntries) > 0 {
-		fmt.Fprintf(os.Stdout, "\n%s\n", t.applyStyle(styleDivider, "── Errors ────────────────────────────────"))
+		fmt.Fprintf(t.out, "\n%s\n", t.applyStyle(styleDivider, "── Errors ────────────────────────────────"))
 		for _, r := range errEntries {
-			fmt.Fprintf(os.Stdout, "%s %s — %s\n", t.applyStyle(styleErr, "[ERR]"), r.project, errorSummaryLine(r.err))
+			fmt.Fprintf(t.out, "%s %s — %s\n", t.applyStyle(styleErr, "[ERR]"), r.project, errorSummaryLine(r.err))
 		}
 	}
 	if showSkipped && len(skipEntries) > 0 {
-		fmt.Fprintf(os.Stdout, "\n%s\n", t.applyStyle(styleDivider, "── Skipped ───────────────────────────────"))
+		fmt.Fprintf(t.out, "\n%s\n", t.applyStyle(styleDivider, "── Skipped ───────────────────────────────"))
 		for _, r := range skipEntries {
-			fmt.Fprintf(os.Stdout, "%s %s — %s\n", t.applyStyle(styleSkip, "[SKIP]"), r.project, r.reason)
+			fmt.Fprintf(t.out, "%s %s — %s\n", t.applyStyle(styleSkip, "[SKIP]"), r.project, r.reason)
 		}
 	}
 }
@@ -442,7 +458,7 @@ func (t *tracker) printJSON(command string, warnings []string) {
 		Warnings: warnings,
 	}
 	data, _ := json.MarshalIndent(out, "", "  ")
-	fmt.Fprintf(os.Stdout, "%s\n", data)
+	fmt.Fprintf(t.out, "%s\n", data)
 }
 
 // toJSON converts a result to its JSON entry.

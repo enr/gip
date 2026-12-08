@@ -1,981 +1,595 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-func binaryName(name string) string {
-	if runtime.GOOS == "windows" {
-		return name + ".exe"
+// timeoutGuard bounds the runs whose git is stopped by --timeout=1 while the
+// fake git would sleep 30 s: far above the timeout, far below the sleep.
+const timeoutGuard = 15 * time.Second
+
+func TestMissingConfigFile_ExitsUsageWithoutBanner(t *testing.T) {
+	r := expectExit(t, exitUsage, "-f", filepath.Join(t.TempDir(), "nope.yml"), "status")
+	if !strings.Contains(r.stderr, "nope.yml") {
+		t.Errorf("the error must name the configuration file:\n%s", r)
 	}
-	return name
-}
-
-func TestMainExitCode_Failure(t *testing.T) {
-	// Build the binary
-	tmpDir := t.TempDir()
-	binPath := filepath.Join(tmpDir, binaryName("gip"))
-
-	buildCmd := exec.Command("go", "build", "-o", binPath)
-	buildCmd.Dir = filepath.Dir(binPath) // actually we need to run it in the package dir
-	buildCmd.Dir = "."
-	if err := buildCmd.Run(); err != nil {
-		t.Fatalf("Failed to build gip: %v", err)
-	}
-
-	// Run with a non-existent config file to force an error
-	runCmd := exec.Command(binPath, "-f", "non_existent_config.yml", "status")
-	err := runCmd.Run()
-
-	if err == nil {
-		t.Fatalf("Expected command to fail and exit with non-zero status, but it succeeded (exit code 0)")
-	}
-
-	// Check if the error is an ExitError (meaning non-zero exit code)
-	if exitErr, ok := err.(*exec.ExitError); ok {
-		if exitErr.ExitCode() == 0 {
-			t.Fatalf("Expected non-zero exit code, got 0")
-		}
-	} else {
-		t.Fatalf("Expected *exec.ExitError, got %T: %v", err, err)
+	if strings.Contains(r.stdout+r.stderr, "Something gone wrong:") {
+		t.Errorf("noisy banner in the output:\n%s", r)
 	}
 }
 
-// buildBinary compiles the gip binary into tmpDir and returns its path.
-func buildBinary(t *testing.T, tmpDir string) string {
+// --- parallelism and timeouts (fake git, no wall-clock oracle) ---
+
+// parallelProjects creates three projects and a fake git whose subcommand
+// sub lasts 300 ms, so that runs started together overlap.
+func parallelProjects(t *testing.T, sub string) (*fakeGit, string) {
 	t.Helper()
-	binPath := filepath.Join(tmpDir, binaryName("gip"))
-	out, err := exec.Command("go", "build", "-o", binPath, ".").CombinedOutput()
-	if err != nil {
-		t.Fatalf("Failed to build gip: %v\n%s", err, out)
+	root := t.TempDir()
+	var dirs []string
+	for _, n := range []string{"repo1", "repo2", "repo3"} {
+		dirs = append(dirs, filepath.Join(root, n))
+		makeGitRepo(t, dirs[len(dirs)-1])
 	}
-	return binPath
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), dirs...)
+	return installFakeGit(t, fakeGitRules{sub: {Sleep: 300 * time.Millisecond}}), cfg
 }
 
-// makeSlowGit creates a fake git executable in tmpDir that sleeps for sleepSecs seconds.
-func makeSlowGit(t *testing.T, tmpDir string, sleepSecs int) {
+func TestPull_SeveralProjects_RunsGitPullConcurrently(t *testing.T) {
+	fake, cfg := parallelProjects(t, "pull")
+	// --force: no dirty check, a single git call per project.
+	expectExit(t, exitOK, "-f", cfg, "pull", "--force")
+	if calls := fake.calls(t, "pull"); len(calls) != 3 {
+		t.Fatalf("want 3 git pull runs, got %+v", calls)
+	}
+	if peak := fake.maxConcurrent(t, "pull"); peak < 2 {
+		t.Errorf("git pull runs never overlapped (peak %d): pull is serial", peak)
+	}
+}
+
+func TestPull_JobsOne_RunsGitPullSerially(t *testing.T) {
+	fake, cfg := parallelProjects(t, "pull")
+	expectExit(t, exitOK, "-f", cfg, "pull", "--force", "-j", "1")
+	if peak := fake.maxConcurrent(t, "pull"); peak != 1 {
+		t.Errorf("-j 1: want one git pull at a time, peak %d", peak)
+	}
+}
+
+func TestFetch_SeveralProjects_RunsGitFetchConcurrently(t *testing.T) {
+	fake, cfg := parallelProjects(t, "fetch")
+	expectExit(t, exitOK, "-f", cfg, "fetch")
+	if calls := fake.calls(t, "fetch"); len(calls) != 3 {
+		t.Fatalf("want 3 git fetch runs, got %+v", calls)
+	}
+	if peak := fake.maxConcurrent(t, "fetch"); peak < 2 {
+		t.Errorf("git fetch runs never overlapped (peak %d): fetch is serial", peak)
+	}
+}
+
+// hungProject is one project whose git subcommand sub hangs for 30 s.
+func hungProject(t *testing.T, sub string) (*fakeGit, string) {
 	t.Helper()
-	var script string
-	var name string
-	if runtime.GOOS == "windows" {
-		name = "git.bat"
-		if sleepSecs > 0 {
-			script = fmt.Sprintf("@echo off\r\ntimeout /t %d /nobreak >nul\r\n", sleepSecs)
-		} else {
-			script = "@echo off\r\n"
-		}
-	} else {
-		name = "git"
-		// "config" (the core.sshCommand lookup before network commands) answers
-		// at once, "not set": only the real git operation is slow.
-		script = fmt.Sprintf("#!/bin/sh\n[ \"$1\" = config ] && exit 1\nexec sleep %d\n", sleepSecs)
-	}
-	fakeGitPath := filepath.Join(tmpDir, name)
-	if err := os.WriteFile(fakeGitPath, []byte(script), 0755); err != nil {
-		t.Fatalf("Failed to create fake git: %v", err)
-	}
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), repo)
+	return installFakeGit(t, fakeGitRules{sub: {Sleep: 30 * time.Second}}), cfg
 }
 
-// makeGitRepo creates a directory that looks like a git repo (has a .git subdir).
-func makeGitRepo(t *testing.T, dir string) {
+// assertTimedOut checks that a run stopped by --timeout=1 failed in time
+// with an error naming the timeout.
+func assertTimedOut(t *testing.T, r gipResult) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0755); err != nil {
-		t.Fatalf("Failed to create repo dir %s: %v", dir, err)
+	if r.code != exitFailure {
+		t.Fatalf("want exit %d for a timed out project, got %s", exitFailure, r)
+	}
+	if r.elapsed > timeoutGuard {
+		t.Errorf("took %v: --timeout=1 not applied", r.elapsed)
+	}
+	p := mustProject(t, decodeCommandJSON(t, r), "repo1")
+	if p.Status != "error" || !strings.Contains(p.Error, "timed out after 1s") {
+		t.Errorf("want an error naming the timeout, got %+v", p)
 	}
 }
 
-// makeConfig writes a gip YAML config file listing the given repos.
-func makeConfig(t *testing.T, path string, repos []string) {
-	t.Helper()
-	var content string
-	for i, repo := range repos {
-		content += fmt.Sprintf("- name: repo%d\n  local_path: %s\n  repository: \"https://example.com/repo%d.git\"\n", i+1, repo, i+1)
-	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		t.Fatalf("Failed to create config: %v", err)
-	}
+func TestFetch_HungGit_StoppedByTimeout(t *testing.T) {
+	_, cfg := hungProject(t, "fetch")
+	assertTimedOut(t, runGipIn(t, "", "-f", cfg, "--json", "fetch", "--timeout=1"))
 }
 
-// TestPullRunsInParallel verifies that pull operates on multiple repos concurrently
-// when the default job count is > 1. With two repos each requiring ~2s of git work,
-// serial execution takes ~4s while parallel execution should take ~2s.
-//
-// This test fails before the parallelism fix (serial ≈ 4s > 3.5s threshold).
-func TestPullRunsInParallel(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping timing test in short mode")
-	}
-
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 2)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	repo2 := filepath.Join(tmpDir, "repo2")
-	makeGitRepo(t, repo1)
-	makeGitRepo(t, repo2)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1, repo2})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	start := time.Now()
-	// No --jobs flag: relies on the default job count being > 1 after the fix.
-	// --force skips the pre-pull dirty check so each repo is a single git call,
-	// keeping this test focused purely on parallelism.
-	exec.Command(binPath, "-f", configPath, "pull", "--force").Run()
-	elapsed := time.Since(start)
-
-	// Serial: ~4s. Parallel (≥2 jobs): ~2s. Allow 3.5s slack.
-	const threshold = 3500 * time.Millisecond
-	if elapsed > threshold {
-		t.Fatalf("pull took %v; expected < %v with parallel execution (suggests serial)", elapsed, threshold)
-	}
+func TestPull_HungGit_StoppedByTimeout(t *testing.T) {
+	_, cfg := hungProject(t, "pull")
+	assertTimedOut(t, runGipIn(t, "", "-f", cfg, "--json", "pull", "--force", "--timeout=1"))
 }
 
-// TestErrorOutputNoBanner verifies that when a command fails the output does not
-// contain the "Something gone wrong:" banner — only the actual error message.
-// This test fails before the fix that removes ui.Errorf from exitError.
-func TestErrorOutputNoBanner(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	cmd := exec.Command(binPath, "-f", "non_existent_config.yml", "status")
-	out, _ := cmd.CombinedOutput()
-
-	if bytes.Contains(out, []byte("Something gone wrong:")) {
-		t.Fatalf("error output contains noisy banner \"Something gone wrong:\"; output:\n%s", out)
-	}
+func TestExec_HungCommand_StoppedByTimeout(t *testing.T) {
+	// The fake git is the hung command run by exec.
+	_, cfg := hungProject(t, "status")
+	assertTimedOut(t, runGipIn(t, "", "-f", cfg, "--json", "exec", "--timeout=1", "--", "git", "status"))
 }
 
-// makeConfigWithTags writes a gip YAML config with tagged repos.
-func makeConfigWithTags(t *testing.T, path string, entries []struct {
-	dir  string
-	tags []string
-}) {
-	t.Helper()
-	var content string
-	for i, e := range entries {
-		content += fmt.Sprintf("- name: repo%d\n  local_path: %s\n  repository: \"https://example.com/r%d.git\"\n", i+1, e.dir, i+1)
-		if len(e.tags) > 0 {
-			content += "  tags:\n"
-			for _, tag := range e.tags {
-				content += fmt.Sprintf("  - %s\n", tag)
+// --- dry run ---
+
+func TestNoop_RunsNoGitCommandAndPrintsDryRunLines(t *testing.T) {
+	for _, args := range [][]string{{"pull"}, {"fetch"}, {"exec", "--", "git", "log"}} {
+		t.Run(args[0], func(t *testing.T) {
+			root := t.TempDir()
+			repo := filepath.Join(root, "repo1")
+			makeGitRepo(t, repo)
+			cfg := makeConfig(t, filepath.Join(root, ".gip"), repo)
+			fake := installFakeGit(t, nil)
+
+			r := expectExit(t, exitOK, append([]string{"--noop", "-f", cfg}, args...)...)
+			if calls := fake.calls(t, ""); len(calls) != 0 {
+				t.Errorf("--noop ran git: %+v", calls)
 			}
-		}
-	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		t.Fatalf("Failed to create config: %v", err)
+			if !strings.Contains(r.stdout, "[DRY-RUN]") || !strings.Contains(r.stdout, repo) {
+				t.Errorf("want a [DRY-RUN] line naming %s:\n%s", repo, r)
+			}
+			if !strings.Contains(r.stdout, "DRY-RUN — no operations performed") {
+				t.Errorf("want the dry-run note under the summary:\n%s", r)
+			}
+		})
 	}
 }
 
-// TestListTabular verifies that `gip list` outputs a table with headers.
-func TestListTabular(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
+// --- configuration lookup ---
 
-	// list reads the state of every repository: it needs a real one.
-	repo1 := filepath.Join(tmpDir, "alpha")
-	runGit(t, tmpDir, "init", "-q", repo1)
+func TestList_PrintsTableWithHeadersAndProject(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "alpha")
+	runGit(t, root, "init", "-q", repo)
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), project("alpha", repo))
 
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	cmd := exec.Command(binPath, "-f", configPath, "list")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("list failed: %v\nOutput: %s", err, out)
-	}
+	r := expectExit(t, exitOK, "-f", cfg, "list")
+	lines := strings.Split(r.stdout, "\n")
 	for _, col := range []string{"NAME", "BRANCH", "STATUS", "PATH", "POLICY", "PROVIDER"} {
-		if !bytes.Contains(out, []byte(col)) {
-			t.Errorf("expected column header %q in list output:\n%s", col, out)
+		if !strings.Contains(lines[0], col) {
+			t.Errorf("header %q missing from %q", col, lines[0])
 		}
 	}
-	if !bytes.Contains(out, []byte("alpha")) {
-		t.Errorf("expected repo name 'alpha' in list output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("default")) {
-		t.Errorf("expected 'default' policy in list output:\n%s", out)
+	row := lineWith(r.stdout, "alpha")
+	if !strings.Contains(row, repo) || !strings.Contains(row, "default") || !strings.Contains(row, "example.com") {
+		t.Errorf("want alpha's row with its path, policy and provider, got %q\n%s", row, r)
 	}
 }
 
-// TestNoopFlag verifies that --noop prints dry-run lines and exits 0 without executing.
-func TestNoopFlag(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	// Use a slow fake git: if noop works correctly it will NOT be called.
-	makeSlowGit(t, tmpDir, 10)
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	start := time.Now()
-	cmd := exec.Command(binPath, "--noop", "-f", configPath, "pull")
-	out, err := cmd.CombinedOutput()
-	elapsed := time.Since(start)
-
-	if err != nil {
-		t.Fatalf("--noop pull failed: %v\nOutput: %s", err, out)
+// lineWith returns the first line of out starting with prefix, or "".
+func lineWith(out, prefix string) string {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, prefix) {
+			return l
+		}
 	}
-	// Should complete well under the 10s fake-git sleep (no git call).
-	// 5s gives headroom for slow Windows CI process startup.
-	if elapsed > 5*time.Second {
-		t.Fatalf("--noop took %v; expected near-instant (no git executed)", elapsed)
-	}
-	if !bytes.Contains(out, []byte("[DRY-RUN]")) {
-		t.Fatalf("expected [DRY-RUN] in output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("DRY-RUN —")) {
-		t.Fatalf("expected noop note in summary:\n%s", out)
-	}
+	return ""
 }
 
-// TestAutoConfigDetection verifies UX-06: .gip in current dir is used automatically.
-func TestAutoConfigDetection(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 0)
+func TestConfigLookup_LocalGipFile(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	workDir := filepath.Join(root, "workspace")
+	cfg := makeConfig(t, filepath.Join(workDir, ".gip"), repo)
+	installFakeGit(t, nil)
 
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	// Write config as .gip in a subdirectory (simulates working directory)
-	workDir := filepath.Join(tmpDir, "workspace")
-	if err := os.MkdirAll(workDir, 0755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	configPath := filepath.Join(workDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	// Clear GIP_FILE so it doesn't interfere
-	t.Setenv("GIP_FILE", "")
-	// Point HOME to a temp dir without .gip so only local .gip is found
-	t.Setenv("HOME", tmpDir)
-
-	// Run from workDir (where .gip lives) without -f flag
-	cmd := exec.Command(binPath, "list")
-	cmd.Dir = workDir
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("list without -f failed: %v\nOutput: %s", err, out)
-	}
-	if !bytes.Contains(out, []byte("repo1")) {
-		t.Fatalf("expected 'repo1' from auto-detected config:\n%s", out)
-	}
-
-	// The auto-detected file is announced on stderr, never on stdout.
-	cmd = exec.Command(binPath, "list")
-	cmd.Dir = workDir
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("list without -f failed: %v", err)
-	}
-	if !strings.Contains(stderr.String(), "using configuration "+configPath) {
-		t.Fatalf("expected the configuration path on stderr, got:\n%s", stderr.String())
-	}
-	if strings.Contains(stdout.String(), "using configuration") {
-		t.Fatalf("configuration path must not go to stdout:\n%s", stdout.String())
-	}
-
-	// --quiet suppresses it.
-	cmd = exec.Command(binPath, "--quiet", "list")
-	cmd.Dir = workDir
-	out, _ = cmd.CombinedOutput()
-	if bytes.Contains(out, []byte("using configuration")) {
-		t.Fatalf("--quiet should suppress the configuration path:\n%s", out)
-	}
-}
-
-// TestGIPFILEEnv verifies UX-06: GIP_FILE env var is respected.
-func TestGIPFILEEnv(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 0)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, "custom.yaml")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("GIP_FILE", configPath)
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	cmd := exec.Command(binPath, "list") // no -f flag
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("list with GIP_FILE failed: %v\nOutput: %s", err, out)
-	}
-	if !bytes.Contains(out, []byte("repo1")) {
-		t.Fatalf("expected 'repo1' from GIP_FILE config:\n%s", out)
-	}
-}
-
-// TestSummaryPrinted verifies that UX-01 summary line appears at end of command output.
-func TestSummaryPrinted(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 0)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	cmd := exec.Command(binPath, "-f", configPath, "status")
-	out, _ := cmd.CombinedOutput()
-
-	if !bytes.Contains(out, []byte("OK:")) {
-		t.Fatalf("expected summary 'OK:' in output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("Duration:")) {
-		t.Fatalf("expected summary 'Duration:' in output:\n%s", out)
-	}
-}
-
-// TestErrorsLastFlag verifies that --errors-last groups errors at end of output.
-func TestErrorsLastFlag(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 0) // fake git that exits 0
-
-	// repo1 exists, repo2 does not → repo2 will be skipped (missing dir)
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	// Write config with a repo that has an unreachable path to force an error
-	configPath := filepath.Join(tmpDir, ".gip")
-	// Use a path with bad chars to force projectPath error - actually
-	// let's use a non-existing dir which becomes "skipped", not "error".
-	// For a real error we need git to fail, which the fake git (exit 0) won't produce.
-	// Instead, use pull on a missing repo without --all: that records opSkipped.
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	cmd := exec.Command(binPath, "-f", configPath, "status", "--errors-last")
-	out, _ := cmd.CombinedOutput()
-
-	// summary line must still be present
-	if !bytes.Contains(out, []byte("OK:")) {
-		t.Fatalf("expected summary with --errors-last:\n%s", out)
-	}
-}
-
-// TestTagFilterStatus verifies that --tag restricts which repos are processed.
-func TestTagFilterStatus(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 0) // instant fake git
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	repo2 := filepath.Join(tmpDir, "repo2")
-	makeGitRepo(t, repo1)
-	makeGitRepo(t, repo2)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfigWithTags(t, configPath, []struct {
-		dir  string
-		tags []string
-	}{
-		{repo1, []string{"work"}},
-		{repo2, []string{"personal"}},
+	t.Run("used without -f and announced on stderr", func(t *testing.T) {
+		r := runGipIn(t, workDir, "list")
+		if r.code != exitOK || !strings.Contains(r.stdout, "repo1") {
+			t.Fatalf("want repo1 listed from the local .gip, got %s", r)
+		}
+		if !strings.Contains(r.stderr, "using configuration "+cfg) {
+			t.Errorf("want the configuration path on stderr, got %s", r)
+		}
+		if strings.Contains(r.stdout, "using configuration") {
+			t.Errorf("the configuration path must not go to stdout:\n%s", r)
+		}
 	})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	// Only repo1 (tagged "work") should be processed; repo2 is skipped.
-	cmd := exec.Command(binPath, "-f", configPath, "status", "--tag", "work")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("status --tag work failed: %v\nOutput: %s", err, out)
-	}
-	if bytes.Contains(out, []byte("repo2")) {
-		t.Fatalf("output contains repo2 which should have been filtered out:\n%s", out)
-	}
-}
-
-// TestBranchCommand verifies that the branch command prints a table with branch names.
-func TestBranchCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	// Fake git that prints "main" to stdout regardless of args.
-	// On Windows use a .bat file; on Unix use a shell script.
-	var fakeGitScript string
-	var fakeGitName string
-	if runtime.GOOS == "windows" {
-		fakeGitName = "git.bat"
-		fakeGitScript = "@echo off\r\necho main\r\n"
-	} else {
-		fakeGitName = "git"
-		fakeGitScript = "#!/bin/sh\necho main\n"
-	}
-	fakeGitPath := filepath.Join(tmpDir, fakeGitName)
-	if err := os.WriteFile(fakeGitPath, []byte(fakeGitScript), 0755); err != nil {
-		t.Fatalf("Failed to create fake git: %v", err)
-	}
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	cmd := exec.Command(binPath, "-f", configPath, "branch")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("branch command failed: %v\nOutput: %s", err, out)
-	}
-	if !bytes.Contains(out, []byte("NAME")) {
-		t.Fatalf("expected table header 'NAME' in output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("main")) {
-		t.Fatalf("expected branch 'main' in output:\n%s", out)
-	}
-}
-
-// TestInitCommand verifies that gip init scans a directory and writes a config file.
-func TestInitCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	// Create a real git repo with an origin remote so getOriginURL works.
-	repoDir := filepath.Join(tmpDir, "myproject")
-	if err := os.MkdirAll(repoDir, 0755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	for _, gitCmd := range [][]string{
-		{"init", repoDir},
-		{"-C", repoDir, "remote", "add", "origin", "https://example.com/myproject.git"},
-	} {
-		if out, err := exec.Command("git", gitCmd...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v\n%s", gitCmd, err, out)
+	t.Run("--quiet hides the announcement", func(t *testing.T) {
+		r := runGipIn(t, workDir, "--quiet", "list")
+		if r.code != exitOK || strings.Contains(r.stdout+r.stderr, "using configuration") {
+			t.Errorf("--quiet must hide the configuration path, got %s", r)
 		}
-	}
+	})
+}
 
-	outputPath := filepath.Join(tmpDir, "out.yaml")
-	cmd := exec.Command(binPath, "init", "--output", outputPath, "--force", repoDir)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("init command failed: %v\nOutput: %s", err, out)
-	}
+func TestConfigLookup_GIPFILE(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	installFakeGit(t, nil)
 
-	data, err := os.ReadFile(outputPath)
-	if err != nil {
-		t.Fatalf("output file not created: %v", err)
-	}
-	if !bytes.Contains(data, []byte("myproject")) {
-		t.Fatalf("output YAML does not contain 'myproject':\n%s", data)
-	}
-	if !bytes.Contains(data, []byte("https://example.com/myproject.git")) {
-		t.Fatalf("output YAML does not contain origin URL:\n%s", data)
+	t.Run("used without -f", func(t *testing.T) {
+		t.Setenv("GIP_FILE", makeConfig(t, filepath.Join(root, "custom.yaml"), repo))
+		if r := expectExit(t, exitOK, "list"); !strings.Contains(r.stdout, "repo1") {
+			t.Errorf("want repo1 from the GIP_FILE configuration:\n%s", r)
+		}
+	})
+	t.Run("missing file is a usage error", func(t *testing.T) {
+		t.Setenv("GIP_FILE", filepath.Join(root, "nope.yaml"))
+		if r := expectExit(t, exitUsage, "list"); !strings.Contains(r.stderr, "GIP_FILE") {
+			t.Errorf("want the error to name GIP_FILE:\n%s", r)
+		}
+	})
+}
+
+// --- summary ---
+
+func TestStatus_PrintsSummaryLine(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), repo)
+	installFakeGit(t, nil)
+
+	r := expectExit(t, exitOK, "-f", cfg, "status")
+	if !strings.Contains(r.stdout, "OK: 1   Errors: 0   Skipped: 0   Duration:") {
+		t.Errorf("want the summary line with one project OK:\n%s", r)
 	}
 }
 
-// TestInitCommand_NoRepos verifies that init exits 0 when no repos with origin are found.
-func TestInitCommand_NoRepos(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	emptyDir := filepath.Join(tmpDir, "empty")
-	if err := os.MkdirAll(emptyDir, 0755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-
-	cmd := exec.Command(binPath, "init", "--output", filepath.Join(tmpDir, "out.yaml"), "--force", emptyDir)
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("expected exit 0 when no repos found, got: %v", err)
-	}
-}
-
-// TestFetchRunsInParallel verifies that fetch operates on multiple repos concurrently.
-func TestFetchRunsInParallel(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping timing test in short mode")
-	}
-
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 2)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	repo2 := filepath.Join(tmpDir, "repo2")
-	makeGitRepo(t, repo1)
-	makeGitRepo(t, repo2)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1, repo2})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	start := time.Now()
-	exec.Command(binPath, "-f", configPath, "fetch").Run()
-	elapsed := time.Since(start)
-
-	const threshold = 3500 * time.Millisecond
-	if elapsed > threshold {
-		t.Fatalf("fetch took %v; expected < %v with parallel execution", elapsed, threshold)
-	}
-}
-
-// TestFetchSkipsPullNever verifies that projects with pull_policy "never" are skipped.
-func TestFetchSkipsPullNever(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	content := fmt.Sprintf("- name: repo1\n  local_path: %s\n  repository: \"https://example.com/r.git\"\n  pull_policy: never\n", repo1)
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-		t.Fatalf("Failed to write config: %v", err)
-	}
-
-	// With pull_policy: never the repo is skipped; no git binary needed, exit 0.
-	cmd := exec.Command(binPath, "-f", configPath, "fetch")
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("Expected exit 0 when all repos are skipped, got: %v", err)
-	}
-}
-
-// TestFetchRespectsTimeout verifies that --timeout kills a hung fetch operation.
-func TestFetchRespectsTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping timing test in short mode")
-	}
-
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 10)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	start := time.Now()
-	exec.Command(binPath, "-f", configPath, "fetch", "--timeout=1").Run()
-	elapsed := time.Since(start)
-
-	const threshold = 2500 * time.Millisecond
-	if elapsed > threshold {
-		t.Fatalf("fetch --timeout=1 took %v; expected < %v", elapsed, threshold)
-	}
-}
-
-// TestExecCommand verifies that exec runs an arbitrary command in each project directory.
-func TestExecCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	cmd := exec.Command(binPath, "-f", configPath, "exec", "--", "echo", "hello-gip")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("exec command failed: %v\nOutput: %s", err, out)
-	}
-	if !bytes.Contains(out, []byte("hello-gip")) {
-		t.Fatalf("expected output to contain 'hello-gip', got: %s", out)
-	}
-}
-
-// TestExecCommand_NoArgs verifies that exec exits non-zero when called without a command.
-func TestExecCommand_NoArgs(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{})
-
-	cmd := exec.Command(binPath, "-f", configPath, "exec")
-	if err := cmd.Run(); err == nil {
-		t.Fatal("expected non-zero exit code when exec is called with no command")
-	}
-}
-
-// TestExecCommand_FailingCommand verifies that exec propagates a non-zero exit from the child.
-func TestExecCommand_FailingCommand(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	cmd := exec.Command(binPath, "-f", configPath, "exec", "--", "false")
-	if err := cmd.Run(); err == nil {
-		t.Fatal("expected non-zero exit code when the executed command fails")
-	}
-}
-
-// TestExecCommand_RespectsTimeout verifies that --timeout kills a hung command.
-func TestExecCommand_RespectsTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping timing test in short mode")
-	}
-
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	start := time.Now()
-	cmd := exec.Command(binPath, "-f", configPath, "exec", "--timeout=1", "--", "sleep", "10")
-	cmd.Run()
-	elapsed := time.Since(start)
-
-	const threshold = 2500 * time.Millisecond
-	if elapsed > threshold {
-		t.Fatalf("exec --timeout=1 took %v; expected < %v (timeout not respected)", elapsed, threshold)
-	}
-}
-
-// TestPullRespectsTimeout verifies that --timeout=N causes each git operation to be
-// killed after N seconds, so a hung remote does not stall the whole command.
-//
-// This test fails before the timeout fix because urfave/cli rejects --timeout as an
-// unknown flag and prints "flag provided but not defined".
-func TestPullRespectsTimeout(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping timing test in short mode")
-	}
-
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 10) // simulates a hung remote
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	start := time.Now()
-	cmd := exec.Command(binPath, "-f", configPath, "pull", "--timeout=1")
-	out, _ := cmd.CombinedOutput()
-	elapsed := time.Since(start)
-
-	// Before the fix --timeout is unrecognized; urfave/cli prints this message.
-	if bytes.Contains(out, []byte("flag provided but not defined")) {
-		t.Fatal("--timeout flag not recognized; fix not applied")
-	}
-
-	// With --timeout=1 the command should return within ~2s (1s timeout + overhead).
-	const threshold = 2500 * time.Millisecond
-	if elapsed > threshold {
-		t.Fatalf("pull --timeout=1 took %v; expected < %v (timeout not respected)", elapsed, threshold)
-	}
-}
-
-// makeDirtyGit installs a fake git that reports an unstaged-modified working tree
-// for `status`, an empty `stash list`, and appends to logPath whenever `pull` runs.
-// This lets tests assert whether a pull was actually attempted.
-func makeDirtyGit(t *testing.T, tmpDir, logPath string) {
+// errorProjects returns a configuration with a readable repository ("good")
+// and one git cannot read ("broken", an empty .git directory).
+func errorProjects(t *testing.T) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
-		t.Skip("dirty-git fake not implemented for windows")
+	root := t.TempDir()
+	good, broken := filepath.Join(root, "good"), filepath.Join(root, "broken")
+	runGit(t, root, "init", "-q", good)
+	makeGitRepo(t, broken)
+	t.Setenv("GIT_CEILING_DIRECTORIES", root)
+	return writeConfig(t, filepath.Join(root, ".gip"), project("good", good), project("broken", broken))
+}
+
+func TestStatus_ErrorsLast_ListsErrorsAfterSummary(t *testing.T) {
+	cfg := errorProjects(t)
+
+	r := expectExit(t, exitFailure, "-f", cfg, "status", "--errors-last")
+	summary, section := strings.Index(r.stdout, "OK: 1   Errors: 1"), strings.Index(r.stdout, "── Errors")
+	errLine := strings.Index(r.stdout, "[ERR] broken")
+	if summary < 0 || section < summary || errLine < section {
+		t.Errorf("want the summary, then the Errors section with broken:\n%s", r)
 	}
-	script := fmt.Sprintf(`#!/bin/sh
-# skip the "-c key=value" options gip passes before the subcommand
-while [ "$1" = -c ]; do shift 2; done
-case "$1" in
-  status)
-    echo "# branch.head main"
-    echo "1 .M N... 100644 100644 100644 aaa bbb file.txt"
-    ;;
-  stash)
-    ;;
-  pull)
-    echo "pulled $(pwd)" >> %q
-    ;;
-esac
-exit 0
-`, logPath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "git"), []byte(script), 0755); err != nil {
-		t.Fatalf("Failed to create fake git: %v", err)
+	if strings.Contains(r.stdout[section:], "good") {
+		t.Errorf("the Errors section must list only failed projects:\n%s", r)
 	}
 }
 
-// TestPullSkipsDirtyByDefault verifies that `gip pull` skips a repo with
-// uncommitted changes unless --force is given.
-func TestPullSkipsDirtyByDefault(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	logPath := filepath.Join(tmpDir, "pull.log")
-	makeDirtyGit(t, tmpDir, logPath)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	// Default: dirty repo must be skipped, no pull attempted.
-	out, _ := exec.Command(binPath, "-f", configPath, "--json", "pull").CombinedOutput()
-	if _, err := os.Stat(logPath); err == nil {
-		t.Fatalf("pull ran on a dirty repo without --force; output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("uncommitted changes")) {
-		t.Fatalf("expected skip reason 'uncommitted changes' in output:\n%s", out)
-	}
-
-	// --force: pull must be attempted despite the dirty tree.
-	if out, err := exec.Command(binPath, "-f", configPath, "pull", "--force").CombinedOutput(); err != nil {
-		t.Fatalf("pull --force failed: %v\n%s", err, out)
-	}
-	if _, err := os.Stat(logPath); err != nil {
-		t.Fatalf("pull --force did not run git pull on the dirty repo: %v", err)
+func TestStatus_WithoutErrorsLast_NoErrorsSection(t *testing.T) {
+	cfg := errorProjects(t)
+	if r := expectExit(t, exitFailure, "-f", cfg, "status"); strings.Contains(r.stdout, "── Errors") {
+		t.Errorf("Errors section printed without --errors-last:\n%s", r)
 	}
 }
 
-// TestPullErrorsWhenDirtyCheckFails verifies that without --force a repo whose
-// working-tree check fails is reported as an error and not pulled blind.
-func TestPullErrorsWhenDirtyCheckFails(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake git not implemented for windows")
-	}
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	logPath := filepath.Join(tmpDir, "pull.log")
-	script := fmt.Sprintf(`#!/bin/sh
-# skip the "-c key=value" options gip passes before the subcommand
-while [ "$1" = -c ]; do shift 2; done
-case "$1" in
-  status)
-    echo "fatal: index file corrupt" >&2
-    exit 128
-    ;;
-  pull)
-    echo "pulled $(pwd)" >> %q
-    ;;
-esac
-exit 0
-`, logPath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "git"), []byte(script), 0755); err != nil {
-		t.Fatalf("Failed to create fake git: %v", err)
-	}
+// --- filters ---
 
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
+func TestStatus_TagFilter_ProcessesOnlyTaggedProjects(t *testing.T) {
+	root := t.TempDir()
+	work, personal := project("repo1", filepath.Join(root, "repo1")), project("repo2", filepath.Join(root, "repo2"))
+	work.Tags, personal.Tags = []string{"work"}, []string{"personal"}
+	makeGitRepo(t, work.LocalPath)
+	makeGitRepo(t, personal.LocalPath)
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), work, personal)
+	fake := installFakeGit(t, nil)
 
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	out, err := exec.Command(binPath, "-f", configPath, "--json", "pull").CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected non-zero exit when the dirty check fails; output:\n%s", out)
+	env := decodeCommandJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "status", "--tag", "work"))
+	if len(env.Projects) != 1 || env.Projects[0].Name != "repo1" || env.Projects[0].Status != "ok" {
+		t.Fatalf("want only repo1, processed; got %+v", env.Projects)
 	}
-	if _, statErr := os.Stat(logPath); statErr == nil {
-		t.Fatalf("pull ran although the dirty check failed; output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("checking repository state")) {
-		t.Fatalf("expected dirty-check error in output:\n%s", out)
+	for _, c := range fake.calls(t, "") {
+		if c.dir == personal.LocalPath {
+			t.Errorf("git ran in the filtered-out project: %+v", c)
+		}
 	}
 }
 
-// TestEmptyLocalPathIsError verifies that a project with an empty local_path is
-// reported as an error instead of resolving to the current directory.
-func TestEmptyLocalPathIsError(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
+func TestBranch_PrintsTableWithCurrentBranch(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), repo)
+	installFakeGit(t, fakeGitRules{"*": {Stdout: "main\n"}})
 
-	// Run from inside a repo: before the fix the empty path resolved to it.
-	cwdRepo := filepath.Join(tmpDir, "cwdrepo")
-	makeGitRepo(t, cwdRepo)
-	configPath := filepath.Join(tmpDir, "cfg.yml")
-	cfg := "- name: x\n  repository: https://github.com/a/b.git\n  local_path: \"\"\n"
-	if err := os.WriteFile(configPath, []byte(cfg), 0644); err != nil {
-		t.Fatalf("write config: %v", err)
+	r := expectExit(t, exitOK, "-f", cfg, "branch")
+	if !strings.Contains(r.stdout, "NAME") {
+		t.Errorf("want the table header:\n%s", r)
 	}
-
-	cmd := exec.Command(binPath, "-f", configPath, "--json", "exec", "--", "pwd")
-	cmd.Dir = cwdRepo
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected non-zero exit for empty local_path; output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("empty local_path")) {
-		t.Fatalf("expected 'empty local_path' error in output:\n%s", out)
+	if row := lineWith(r.stdout, "repo1"); !strings.Contains(row, "main") {
+		t.Errorf("want repo1 on branch main, got row %q\n%s", row, r)
 	}
 }
 
-// TestInitCommand_DuplicateNames verifies that repos sharing a directory name
-// get distinct project names, so the generated config is loadable.
-func TestInitCommand_DuplicateNames(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
+// --- init ---
 
-	scanDir := filepath.Join(tmpDir, "work")
+func TestInit_RepositoryWithOrigin_WritesProjectEntry(t *testing.T) {
+	root := t.TempDir()
+	repoDir := filepath.Join(root, "myproject")
+	runGit(t, root, "init", "-q", repoDir)
+	runGit(t, repoDir, "remote", "add", "origin", "https://example.com/myproject.git")
+	out := filepath.Join(root, "out.yaml")
+
+	expectExit(t, exitOK, "init", "--output", out, "--force", repoDir)
+	entries := readInitEntries(t, []byte(readFile(t, out)))
+	if len(entries) != 1 || entries["myproject"] == "" {
+		t.Fatalf("want one entry named myproject, got %v", entries)
+	}
+	if data := readFile(t, out); !strings.Contains(data, "repository: https://example.com/myproject.git") {
+		t.Errorf("want the origin URL as repository:\n%s", data)
+	}
+}
+
+func TestInit_NoRepositories_ExitsOK(t *testing.T) {
+	root := t.TempDir()
+	empty := filepath.Join(root, "empty")
+	makeDir(t, empty)
+	expectExit(t, exitOK, "init", "--output", filepath.Join(root, "out.yaml"), "--force", empty)
+}
+
+func TestInit_SameDirectoryNames_GetDistinctProjectNames(t *testing.T) {
+	root := t.TempDir()
+	scan := filepath.Join(root, "work")
 	for _, sub := range []string{"a", "b"} {
-		repoDir := filepath.Join(scanDir, sub, "api")
-		if err := os.MkdirAll(repoDir, 0755); err != nil {
-			t.Fatalf("mkdir: %v", err)
-		}
-		for _, gitCmd := range [][]string{
-			{"init", repoDir},
-			{"-C", repoDir, "remote", "add", "origin", "https://example.com/" + sub + "/api.git"},
-		} {
-			if out, err := exec.Command("git", gitCmd...).CombinedOutput(); err != nil {
-				t.Fatalf("git %v: %v\n%s", gitCmd, err, out)
-			}
-		}
+		repo := filepath.Join(scan, sub, "api")
+		makeDir(t, repo)
+		runGit(t, repo, "init", "-q")
+		runGit(t, repo, "remote", "add", "origin", "https://example.com/"+sub+"/api.git")
 	}
+	out := filepath.Join(root, "out.yaml")
 
-	outputPath := filepath.Join(tmpDir, "out.yaml")
-	if out, err := exec.Command(binPath, "init", "--output", outputPath, "--force", scanDir).CombinedOutput(); err != nil {
-		t.Fatalf("init command failed: %v\nOutput: %s", err, out)
+	expectExit(t, exitOK, "init", "--output", out, "--force", scan)
+	expectExit(t, exitOK, "-f", out, "list")
+	entries := readInitEntries(t, []byte(readFile(t, out)))
+	if _, a := entries["a/api"]; !a {
+		t.Errorf("want a project named a/api, got %v", entries)
 	}
-	if out, err := exec.Command(binPath, "-f", outputPath, "list").CombinedOutput(); err != nil {
-		t.Fatalf("generated config rejected: %v\nOutput: %s", err, out)
+	if _, b := entries["b/api"]; !b {
+		t.Errorf("want a project named b/api, got %v", entries)
 	}
-	data, err := os.ReadFile(outputPath)
+}
+
+// --- fetch ---
+
+func TestFetch_PullPolicyNever_SkipsWithoutGit(t *testing.T) {
+	root := t.TempDir()
+	p := project("repo1", filepath.Join(root, "repo1"))
+	p.PullPolicy = "never"
+	makeGitRepo(t, p.LocalPath)
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), p)
+	fake := installFakeGit(t, nil)
+
+	env := decodeCommandJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "fetch"))
+	if got := mustProject(t, env, "repo1"); got.Status != "skipped" || got.Reason != reasonPullNever {
+		t.Errorf("want repo1 skipped for %q, got %+v", reasonPullNever, got)
+	}
+	if calls := fake.calls(t, "fetch"); len(calls) != 0 {
+		t.Errorf("git fetch ran on a pull_policy: never project: %+v", calls)
+	}
+}
+
+// --- exec ---
+
+func singleProject(t *testing.T) (string, string) {
+	t.Helper()
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	return repo, makeConfig(t, filepath.Join(root, ".gip"), repo)
+}
+
+func TestExec_RunsCommandInProjectDirectory(t *testing.T) {
+	repo, cfg := singleProject(t)
+	fake := installFakeGit(t, fakeGitRules{"log": {Stdout: "hello-gip\n"}})
+
+	r := expectExit(t, exitOK, "-f", cfg, "exec", "--", "git", "log")
+	if !strings.Contains(r.stdout, "hello-gip") {
+		t.Errorf("want the command output:\n%s", r)
+	}
+	if calls := fake.calls(t, "log"); len(calls) != 1 || !samePath(calls[0].dir, repo) {
+		t.Errorf("want one run in %s, got %+v", repo, calls)
+	}
+}
+
+func TestExec_NoCommand_ExitsUsage(t *testing.T) {
+	_, cfg := singleProject(t)
+	if r := expectExit(t, exitUsage, "-f", cfg, "exec"); r.stderr == "" {
+		t.Errorf("want an explanation on stderr:\n%s", r)
+	}
+}
+
+func TestExec_FailingCommand_ExitsFailureWithItsExitCode(t *testing.T) {
+	_, cfg := singleProject(t)
+	installFakeGit(t, fakeGitRules{"*": {Exit: 3, Stderr: "boom\n"}})
+
+	p := mustProject(t, decodeCommandJSON(t, expectExit(t, exitFailure, "-f", cfg, "--json", "exec", "--", "git", "log")), "repo1")
+	if p.Status != "error" || p.Exec == nil || p.Exec.ExitCode != 3 || p.Exec.Stderr != "boom\n" {
+		t.Errorf("want an error with exit code 3 and the stderr, got %+v (exec %+v)", p, p.Exec)
+	}
+}
+
+func TestExec_FilterCheckFails_CommandNotRun(t *testing.T) {
+	_, cfg := singleProject(t)
+	fake := installFakeGit(t, fakeGitRules{"status": {Exit: 128, Stderr: "fatal: not a git repository\n"}})
+
+	r := expectExit(t, exitFailure, "-f", cfg, "exec", "--dirty", "--", "git", "log")
+	if calls := fake.calls(t, "log"); len(calls) != 0 {
+		t.Errorf("the command ran although the repository state could not be read: %+v", calls)
+	}
+	if !strings.Contains(r.stdout+r.stderr, "checking repository state") {
+		t.Errorf("want the filter-check error:\n%s", r)
+	}
+}
+
+func TestExec_EmptyLocalPath_ReportedNotResolvedToCwd(t *testing.T) {
+	root := t.TempDir()
+	cwdRepo := filepath.Join(root, "cwdrepo")
+	makeGitRepo(t, cwdRepo)
+	cfg := writeConfig(t, filepath.Join(root, "cfg.yml"), project("x", ""))
+	fake := installFakeGit(t, nil)
+
+	// Run from inside a repository: an empty path must not resolve to it.
+	r := runGipIn(t, cwdRepo, "-f", cfg, "--json", "exec", "--", "git", "log")
+	if r.code != exitFailure {
+		t.Fatalf("want exit %d, got %s", exitFailure, r)
+	}
+	if !strings.Contains(r.stdout+r.stderr, "empty local_path") {
+		t.Errorf("want the empty local_path error:\n%s", r)
+	}
+	if calls := fake.calls(t, ""); len(calls) != 0 {
+		t.Errorf("the command ran for a project without local_path: %+v", calls)
+	}
+}
+
+// --- pull and the working tree ---
+
+// dirtyStatus is a porcelain v2 status with one unstaged modified file.
+const dirtyStatus = "# branch.head main\n1 .M N... 100644 100644 100644 aaa bbb file.txt\n"
+
+func TestPull_DirtyRepository_SkippedWithoutForce(t *testing.T) {
+	_, cfg := singleProject(t)
+	fake := installFakeGit(t, fakeGitRules{"status": {Stdout: dirtyStatus}})
+
+	p := mustProject(t, decodeCommandJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "pull")), "repo1")
+	if p.Status != "skipped" || p.Reason != reasonUncommitted {
+		t.Errorf("want repo1 skipped for %q, got %+v", reasonUncommitted, p)
+	}
+	if calls := fake.calls(t, "pull"); len(calls) != 0 {
+		t.Errorf("git pull ran on a dirty repository: %+v", calls)
+	}
+}
+
+func TestPull_DirtyRepository_PulledWithForce(t *testing.T) {
+	repo, cfg := singleProject(t)
+	fake := installFakeGit(t, fakeGitRules{"status": {Stdout: dirtyStatus}})
+
+	expectExit(t, exitOK, "-f", cfg, "pull", "--force")
+	if calls := fake.calls(t, "pull"); len(calls) != 1 || !samePath(calls[0].dir, repo) {
+		t.Errorf("want one git pull in %s, got %+v", repo, calls)
+	}
+}
+
+func TestPull_DirtyCheckFails_ErrorAndNoPull(t *testing.T) {
+	_, cfg := singleProject(t)
+	fake := installFakeGit(t, fakeGitRules{"status": {Exit: 128, Stderr: "fatal: index file corrupt\n"}})
+
+	p := mustProject(t, decodeCommandJSON(t, expectExit(t, exitFailure, "-f", cfg, "--json", "pull")), "repo1")
+	if p.Status != "error" || !strings.Contains(p.Error, "checking repository state") {
+		t.Errorf("want the dirty-check error, got %+v", p)
+	}
+	if calls := fake.calls(t, "pull"); len(calls) != 0 {
+		t.Errorf("git pull ran although the dirty check failed: %+v", calls)
+	}
+}
+
+func TestPull_DirtyFilterWithoutForce_ExitsUsage(t *testing.T) {
+	_, cfg := singleProject(t)
+	if r := expectExit(t, exitUsage, "-f", cfg, "pull", "--dirty"); !strings.Contains(r.stderr, "--force") {
+		t.Errorf("want the error to mention --force:\n%s", r)
+	}
+}
+
+func TestPull_AllWithFailingClone_ReportsProjectError(t *testing.T) {
+	requireGit(t)
+	root := t.TempDir()
+	p := project("gone", filepath.Join(root, "gone"))
+	p.Repository = filepath.Join(root, "no-such-origin.git")
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), p)
+
+	got := mustProject(t, decodeCommandJSON(t, expectExit(t, exitFailure, "-f", cfg, "--json", "pull", "--all")), "gone")
+	if got.Status != "error" || got.Error == "" {
+		t.Errorf("want the clone error on the project, got %+v", got)
+	}
+}
+
+func TestPull_ShowSkipped_ListsSkippedProjectsWithReason(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo1")
+	makeGitRepo(t, repo)
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), repo, filepath.Join(root, "missing"))
+	installFakeGit(t, nil)
+
+	t.Run("without --show-skipped", func(t *testing.T) {
+		if r := expectExit(t, exitOK, "-f", cfg, "pull"); strings.Contains(r.stdout, "[SKIP]") {
+			t.Errorf("skipped section printed without --show-skipped:\n%s", r)
+		}
+	})
+	t.Run("with --show-skipped", func(t *testing.T) {
+		r := expectExit(t, exitOK, "-f", cfg, "pull", "--show-skipped")
+		if !strings.Contains(r.stdout, "[SKIP] repo2 — "+reasonDirMissing) {
+			t.Errorf("want repo2 listed with its reason:\n%s", r)
+		}
+		if strings.Contains(r.stdout, "[SKIP] repo1") {
+			t.Errorf("pulled project listed as skipped:\n%s", r)
+		}
+	})
+}
+
+// --- list ---
+
+func TestListJSON_ReportsResolvedLocalPath(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-q", filepath.Join(root, "repo1"))
+	cfg := writeConfig(t, filepath.Join(root, "cfg.yml"), project("repo1", "repo1"))
+
+	got := decodeListJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "list"))
+	if want := filepath.Join(root, "repo1"); len(got.Projects) != 1 || got.Projects[0].LocalPath != want {
+		t.Fatalf("want local_path %q, got %+v", want, got.Projects)
+	}
+}
+
+func TestList_All_ShowsDisabledProjects(t *testing.T) {
+	root := t.TempDir()
+	on, off := project("on", filepath.Join(root, "on")), project("off", filepath.Join(root, "off"))
+	off.Disabled = true
+	runGit(t, root, "init", "-q", on.LocalPath)
+	runGit(t, root, "init", "-q", off.LocalPath)
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), on, off)
+
+	if got := decodeListJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "list")); len(got.Projects) != 1 || got.Projects[0].Name != "on" {
+		t.Errorf("without --all: want only the enabled project, got %+v", got.Projects)
+	}
+	got := decodeListJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "list", "--all"))
+	disabled := map[string]bool{}
+	for _, p := range got.Projects {
+		disabled[p.Name] = p.Disabled
+	}
+	if len(disabled) != 2 || disabled["on"] || !disabled["off"] {
+		t.Errorf("--all: want on and off (disabled), got %+v", got.Projects)
+	}
+}
+
+func decodeListJSON(t *testing.T, r gipResult) listOutputJSON {
+	t.Helper()
+	var out listOutputJSON
+	if err := json.Unmarshal([]byte(r.stdout), &out); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, r)
+	}
+	return out
+}
+
+// --- small helpers ---
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
 	if err != nil {
-		t.Fatalf("read output: %v", err)
+		t.Fatalf("reading %s: %v", path, err)
 	}
-	for _, want := range []string{"name: a/api", "name: b/api"} {
-		if !bytes.Contains(data, []byte(want)) {
-			t.Fatalf("expected %q in generated config:\n%s", want, data)
-		}
-	}
+	return string(data)
 }
 
-// TestPullDirtyRequiresForce verifies that pull --dirty without --force is
-// rejected instead of silently skipping every repository.
-func TestPullDirtyRequiresForce(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-
-	out, err := exec.Command(binPath, "-f", configPath, "pull", "--dirty").CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected pull --dirty without --force to fail; output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("--force")) {
-		t.Fatalf("expected the error to mention --force:\n%s", out)
-	}
-}
-
-// TestExecFilterErrorDoesNotRun verifies that when a filter needs the repo
-// state and reading it fails, the command is not run and an error is reported.
-func TestExecFilterErrorDoesNotRun(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	// An empty .git directory: isProjectDir accepts it, git status fails.
-	repo1 := filepath.Join(tmpDir, "broken")
-	makeGitRepo(t, repo1)
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1})
-	marker := filepath.Join(tmpDir, "ran")
-
-	cmd := exec.Command(binPath, "-f", configPath, "exec", "--dirty", "--", "touch", marker)
-	cmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+tmpDir)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected non-zero exit when the filter check fails; output:\n%s", out)
-	}
-	if _, statErr := os.Stat(marker); statErr == nil {
-		t.Fatalf("command ran although the repo state could not be read; output:\n%s", out)
-	}
-	if !bytes.Contains(out, []byte("checking repository state")) {
-		t.Fatalf("expected filter-check error in output:\n%s", out)
-	}
-}
-
-// TestListJSONResolvedLocalPath verifies that list --json reports the resolved
-// local_path (here relative to the config file), like the other commands.
-func TestListJSONResolvedLocalPath(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	runGit(t, tmpDir, "init", "-q", filepath.Join(tmpDir, "repo1"))
-	configPath := filepath.Join(tmpDir, "cfg.yml")
-	cfg := "- name: repo1\n  repository: https://example.com/r.git\n  local_path: repo1\n"
-	if err := os.WriteFile(configPath, []byte(cfg), 0644); err != nil {
+func makeDir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, err := exec.Command(binPath, "-f", configPath, "--json", "list").Output()
-	if err != nil {
-		t.Fatalf("list --json failed: %v\n%s", err, out)
-	}
-	var got listOutputJSON
-	if err := json.Unmarshal(out, &got); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, out)
-	}
-	want := filepath.Join(tmpDir, "repo1")
-	if len(got.Projects) != 1 || got.Projects[0].LocalPath != want {
-		t.Fatalf("local_path: got %+v, want %q", got.Projects, want)
-	}
 }
 
-// TestShowSkippedFlag verifies that --show-skipped lists each skipped project with its reason.
-func TestShowSkippedFlag(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	makeSlowGit(t, tmpDir, 0)
-
-	repo1 := filepath.Join(tmpDir, "repo1")
-	makeGitRepo(t, repo1)
-	missing := filepath.Join(tmpDir, "missing")
-
-	configPath := filepath.Join(tmpDir, ".gip")
-	makeConfig(t, configPath, []string{repo1, missing})
-
-	t.Setenv("PATH", tmpDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	out, _ := exec.Command(binPath, "-f", configPath, "pull").CombinedOutput()
-	if bytes.Contains(out, []byte("[SKIP]")) {
-		t.Fatalf("skipped section printed without --show-skipped:\n%s", out)
-	}
-
-	out, _ = exec.Command(binPath, "-f", configPath, "pull", "--show-skipped").CombinedOutput()
-	if !bytes.Contains(out, []byte("[SKIP] repo2 — directory does not exist")) {
-		t.Fatalf("expected skipped project with reason:\n%s", out)
-	}
-	if bytes.Contains(out, []byte("[SKIP] repo1")) {
-		t.Fatalf("pulled project listed as skipped:\n%s", out)
-	}
+// samePath compares two paths after resolving symbolic links (macOS /tmp).
+func samePath(a, b string) bool {
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	return errA == nil && errB == nil && ra == rb
 }

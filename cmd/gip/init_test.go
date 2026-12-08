@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -33,9 +32,7 @@ func TestPortableLocalPath(t *testing.T) {
 // makeOriginRepo creates a git repository with an origin remote.
 func makeOriginRepo(t *testing.T, dir string) {
 	t.Helper()
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
-	}
+	makeDir(t, dir)
 	runGit(t, dir, "init", "-q")
 	runGit(t, dir, "remote", "add", "origin", "https://example.com/"+filepath.Base(dir)+".git")
 }
@@ -53,58 +50,66 @@ func readInitEntries(t *testing.T, data []byte) map[string]string {
 	return m
 }
 
-func TestInitPortableAndScriptable(t *testing.T) {
-	root := t.TempDir()
-	binPath := buildBinary(t, root)
-	home := filepath.Join(root, "home")
-	work := filepath.Join(home, "work")
+// initFixture is a home with a repository under work/ and one directly in
+// home, both with an origin.
+func initFixture(t *testing.T) (root, home, work string) {
+	t.Helper()
+	root = t.TempDir()
+	home = filepath.Join(root, "home")
+	work = filepath.Join(home, "work")
 	makeOriginRepo(t, filepath.Join(work, "api"))
 	makeOriginRepo(t, filepath.Join(home, "dotfiles"))
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	t.Setenv("GIP_FILE", "")
+	return root, home, work
+}
 
-	// Relative to the output file below it, ~/ elsewhere under home.
+func TestInit_OutputFile_PathsRelativeToItOrHome(t *testing.T) {
+	_, home, work := initFixture(t)
 	cfg := filepath.Join(work, ".gip")
-	if _, stderr, code := runGip(t, binPath, "init", home, "-o", cfg); code != exitOK {
-		t.Fatalf("init: exit %d\n%s", code, stderr)
-	}
-	data, err := os.ReadFile(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := readInitEntries(t, data)
+
+	expectExit(t, exitOK, "init", home, "-o", cfg)
+	got := readInitEntries(t, []byte(readFile(t, cfg)))
 	if got["api"] != "api" || got["dotfiles"] != "~/dotfiles" {
-		t.Errorf("local_path values: %v", got)
+		t.Errorf("local_path values = %v, want api: api, dotfiles: ~/dotfiles", got)
 	}
 	// The generated file works from any directory.
-	if stdout, stderr, code := runGip(t, binPath, "-f", cfg, "--strict", "list"); code != exitOK {
-		t.Fatalf("list of the generated file: exit %d\n%s%s", code, stdout, stderr)
-	}
+	expectExit(t, exitOK, "-f", cfg, "--strict", "list")
+}
 
-	// An existing file without a terminal: exit 2 with the ways out.
-	_, stderr, code := runGip(t, binPath, "init", home, "-o", cfg)
-	if code != exitUsage || !strings.Contains(stderr, "--force") || !strings.Contains(stderr, "-o -") {
-		t.Errorf("existing file: exit %d\n%s", code, stderr)
-	}
+func TestInit_ExistingFileWithoutTerminal_ExitsUsage(t *testing.T) {
+	_, home, work := initFixture(t)
+	cfg := filepath.Join(work, ".gip")
+	expectExit(t, exitOK, "init", home, "-o", cfg)
 
-	// -o -: clean YAML on stdout, progress on stderr.
-	stdout, stderr, code := runGip(t, binPath, "init", home, "-o", "-")
-	if code != exitOK || !strings.Contains(stderr, "found api") || strings.Contains(stdout, "found") {
-		t.Fatalf("-o -: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
+	r := expectExit(t, exitUsage, "init", home, "-o", cfg)
+	if !strings.Contains(r.stderr, "--force") || !strings.Contains(r.stderr, "-o -") {
+		t.Errorf("want the ways out (--force, -o -):\n%s", r)
 	}
-	if got := readInitEntries(t, []byte(stdout)); got["api"] != "~/work/api" {
-		t.Errorf("-o - local_path values: %v", got)
-	}
+}
 
-	// --absolute keeps absolute paths.
-	stdout, _, _ = runGip(t, binPath, "init", home, "-o", "-", "--absolute")
-	if got := readInitEntries(t, []byte(stdout)); got["api"] != filepath.Join(work, "api") {
-		t.Errorf("--absolute local_path values: %v", got)
-	}
+func TestInit_Stdout_YAMLOnStdoutProgressOnStderr(t *testing.T) {
+	_, home, _ := initFixture(t)
 
-	// Not a directory: usage error.
-	if _, _, code := runGip(t, binPath, "init", filepath.Join(root, "nope")); code != exitUsage {
-		t.Errorf("init of a missing directory: exit %d", code)
+	r := expectExit(t, exitOK, "init", home, "-o", "-")
+	if !strings.Contains(r.stderr, "found api") || strings.Contains(r.stdout, "found") {
+		t.Errorf("want progress on stderr only:\n%s", r)
 	}
+	if got := readInitEntries(t, []byte(r.stdout)); got["api"] != "~/work/api" {
+		t.Errorf("local_path values = %v, want api: ~/work/api", got)
+	}
+}
+
+func TestInit_Absolute_KeepsAbsolutePaths(t *testing.T) {
+	_, home, work := initFixture(t)
+
+	r := expectExit(t, exitOK, "init", home, "-o", "-", "--absolute")
+	if got := readInitEntries(t, []byte(r.stdout)); got["api"] != filepath.Join(work, "api") {
+		t.Errorf("local_path values = %v, want api: %s", got, filepath.Join(work, "api"))
+	}
+}
+
+func TestInit_MissingDirectory_ExitsUsage(t *testing.T) {
+	root, _, _ := initFixture(t)
+	expectExit(t, exitUsage, "init", filepath.Join(root, "nope"))
 }

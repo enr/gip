@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -70,12 +69,6 @@ func TestHoistGlobalFlags(t *testing.T) {
 	}
 }
 
-// gitStderrError builds an error that carries raw git stderr, trailing
-// newlines included, as the git wrapper does.
-func gitStderrError(msg string) error {
-	return errors.New(msg)
-}
-
 func TestErrorSummaryLine(t *testing.T) {
 	cases := []struct {
 		err  error
@@ -83,10 +76,10 @@ func TestErrorSummaryLine(t *testing.T) {
 	}{
 		{errors.New("exit status 1"), "exit status 1"},
 		{
-			gitStderrError("exit status 128: Cloning into '/x'...\nfatal: could not read Username for 'https://github.com': terminal prompts disabled\n"),
+			errors.New("exit status 128: Cloning into '/x'...\nfatal: could not read Username for 'https://github.com': terminal prompts disabled\n"),
 			"exit status 128: fatal: could not read Username for 'https://github.com': terminal prompts disabled (hint: authentication required: configure a git credential helper or use an SSH URL)",
 		},
-		{gitStderrError("exit status 2: first\nsecond\n\n"), "exit status 2: second"},
+		{errors.New("exit status 2: first\nsecond\n\n"), "exit status 2: second"},
 		{errors.New("ssh: connect\nfatal: Could not resolve host: nowhere"), "ssh: fatal: Could not resolve host: nowhere (hint: host not resolved: check the repository URL and the network)"},
 	}
 	for _, tc := range cases {
@@ -137,98 +130,74 @@ func TestANSIStripWriter(t *testing.T) {
 	}
 }
 
-// TestCLIOutputHygiene runs the binary with output captured (not a terminal):
-// no ANSI codes, no provider noise, no configuration banner for -f, global
-// flags accepted after the command, usage errors with status 2.
-func TestCLIOutputHygiene(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-
-	missing := filepath.Join(tmpDir, "missing")
-	configPath := filepath.Join(tmpDir, "gip.yml")
-	content := "- name: selfhosted\n  repository: \"https://git.internal.example/team/app.git\"\n  local_path: " + missing + "\n"
-	if err := os.WriteFile(configPath, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("NO_COLOR", "")
-	t.Setenv("FORCE_COLOR", "")
-	t.Setenv("GIP_FILE", "")
-
-	run := func(args ...string) (string, string, int) { return runGip(t, binPath, args...) }
-
-	stdout, stderr, code := run("-f", configPath, "status")
-	if code != 0 {
-		t.Fatalf("status exit %d\n%s%s", code, stdout, stderr)
-	}
-	if strings.Contains(stdout+stderr, "\x1b[") {
-		t.Errorf("ANSI codes written to a non-terminal:\n%q\n%q", stdout, stderr)
-	}
-	if strings.Contains(stderr, "provider") {
-		t.Errorf("provider notice must be shown only with --debug:\n%s", stderr)
-	}
-	if strings.Contains(stderr, "using configuration") {
-		t.Errorf("no configuration banner expected with -f:\n%s", stderr)
-	}
-	if !strings.Contains(stderr, "selfhosted: "+missing+" does not exist (clone it with 'gip pull --all'") {
-		t.Errorf("the missing directory warning must still be printed:\n%s", stderr)
-	}
-
-	// Global flag after the command.
-	stdout, stderr, code = run("status", "-f", configPath, "--json")
-	if code != 0 || !strings.HasPrefix(strings.TrimSpace(stdout), "{") {
-		t.Fatalf("status -f ... --json: exit %d\nstdout: %s\nstderr: %s", code, stdout, stderr)
-	}
-
-	// Unknown command: one line, suggestion, status 2.
-	_, stderr, code = run("-f", configPath, "stauts")
-	if code != 2 || !strings.Contains(stderr, `unknown command "stauts"`) || !strings.Contains(stderr, `"status"`) {
-		t.Fatalf("unknown command: exit %d\n%s", code, stderr)
-	}
-
-}
-
-// TestCLIConfigurationErrors checks that configuration errors are reported once
-// and point to the way out.
-func TestCLIConfigurationErrors(t *testing.T) {
-	tmpDir := t.TempDir()
-	binPath := buildBinary(t, tmpDir)
-	t.Setenv("GIP_FILE", "")
-
-	// Missing configuration: the way out is in the message.
-	t.Setenv("HOME", tmpDir)
-	cmd := exec.Command(binPath, "status")
-	cmd.Dir = tmpDir
-	out, _ := cmd.CombinedOutput()
-	if !bytes.Contains(out, []byte("gip init")) {
-		t.Fatalf("missing configuration must point to 'gip init':\n%s", out)
-	}
-
-	// Invalid configuration: reported once.
-	bad := filepath.Join(tmpDir, "bad.yml")
-	if err := os.WriteFile(bad, []byte("- name: x\n  local_path: [\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	_, stderr, code := runGip(t, binPath, "-f", bad, "list")
-	if code != exitUsage || strings.Count(stderr, "did not find expected node content") != 1 {
-		t.Fatalf("invalid configuration: exit %d\n%s", code, stderr)
-	}
-}
-
-// runGip runs the gip binary and returns its stdout, stderr and exit status.
-func runGip(t *testing.T, binPath string, args ...string) (string, string, int) {
+// hygieneConfig is a project on a self-hosted provider whose directory is
+// missing, run with output captured (not a terminal).
+func hygieneConfig(t *testing.T) (cfg, missing string) {
 	t.Helper()
-	cmd := exec.Command(binPath, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
-	code := 0
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		code = ee.ExitCode()
-	} else if err != nil {
-		t.Fatalf("run %v: %v", args, err)
+	root := t.TempDir()
+	missing = filepath.Join(root, "missing")
+	cfg = writeConfig(t, filepath.Join(root, "gip.yml"),
+		gipProject{Name: "selfhosted", Repository: "https://git.internal.example/team/app.git", LocalPath: missing})
+	return cfg, missing
+}
+
+func TestCLIOutput_NonTerminal_NoColorsNoNoise(t *testing.T) {
+	cfg, missing := hygieneConfig(t)
+
+	r := expectExit(t, exitOK, "-f", cfg, "status")
+	if strings.Contains(r.stdout+r.stderr, "\x1b[") {
+		t.Errorf("ANSI codes written to a non-terminal:\n%q\n%q", r.stdout, r.stderr)
 	}
-	return stdout.String(), stderr.String(), code
+	if strings.Contains(r.stderr, "provider") {
+		t.Errorf("provider notice must be shown only with --debug:\n%s", r)
+	}
+	if strings.Contains(r.stderr, "using configuration") {
+		t.Errorf("no configuration banner expected with -f:\n%s", r)
+	}
+	if !strings.Contains(r.stderr, "selfhosted: "+missing+" does not exist (clone it with 'gip pull --all'") {
+		t.Errorf("the missing directory warning must still be printed:\n%s", r)
+	}
+}
+
+func TestCLIOutput_GlobalFlagsAfterCommand(t *testing.T) {
+	cfg, _ := hygieneConfig(t)
+	env := decodeCommandJSON(t, expectExit(t, exitOK, "status", "-f", cfg, "--json"))
+	if env.Command != "status" || len(env.Projects) != 1 {
+		t.Errorf("want the status envelope of one project, got %+v", env)
+	}
+}
+
+func TestCLIOutput_UnknownCommand_SuggestsAndExitsUsage(t *testing.T) {
+	cfg, _ := hygieneConfig(t)
+	r := expectExit(t, exitUsage, "-f", cfg, "stauts")
+	if !strings.Contains(r.stderr, `unknown command "stauts"`) || !strings.Contains(r.stderr, `"status"`) {
+		t.Errorf("want the unknown command and the suggestion:\n%s", r)
+	}
+}
+
+func TestCLIConfigurationErrors_MissingConfigurationPointsToInit(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	if r := runGipIn(t, dir, "status"); r.code != exitUsage || !strings.Contains(r.stderr, "gip init") {
+		t.Errorf("want exit %d and a pointer to 'gip init', got %s", exitUsage, r)
+	}
+}
+
+func TestCLIConfigurationErrors_InvalidYAMLReportedOnce(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "bad.yml")
+	writeFile(t, bad, "- name: x\n  local_path: [\n")
+	r := expectExit(t, exitUsage, "-f", bad, "list")
+	if n := strings.Count(r.stderr, "did not find expected node content"); n != 1 {
+		t.Errorf("want the parse error once, got %d times:\n%s", n, r)
+	}
+}
+
+func TestCLIConfigurationErrors_InvalidJSONIsUsageError(t *testing.T) {
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	writeFile(t, bad, `[{"name": "x", "local_path": "/tmp/x"`)
+	if r := expectExit(t, exitUsage, "-f", bad, "list"); !strings.Contains(r.stderr, "bad.json") {
+		t.Errorf("want the error to name the file:\n%s", r)
+	}
 }
 
 func TestMoveFlagsBeforeArgs(t *testing.T) {

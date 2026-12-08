@@ -30,7 +30,7 @@ The binary lives in `cmd/gip/` (package `main`). The library lives in `lib/core/
 
 ### `lib/core/`
 
-- **`runcmd.go`** — `runcmdWrapper` interface + `defaultGitWrapper` that executes the `git` binary. The interface exists solely for test injection: `stubs_test.go` provides `mockGitWrapper`.
+- **`runcmd.go`** — `runcmdWrapper` interface + `defaultGitWrapper` that executes the `git` binary. The interface exists solely for test injection: `stubs_test.go` provides `mockGitWrapper` and `newTestGit`.
 - **`git.go`** — `GitCommands` struct. Every public method (Clone, Pull, Status, Fetch, CurrentBranch) calls `executor.exec(runcmdWrapperRequest{})` and synchronises output through `outputMu sync.Mutex` before calling `ui.Title`/`ui.Lifecycle`. `Status` also returns the porcelain output; `Head`/`CountCommits` let `pull --json` report what changed. Failures are printed inline by `showFailure` ("git <op> failed (exit status N)" + stderr), once.
 - **`exec.go`** — `CommandRunner` for arbitrary shell commands (used by `gip exec`). Same mutex-guarded output pattern as `GitCommands`; `Run` returns an `ExecResult` (stdout, stderr, exit code, `-1` when not started or killed).
 
@@ -116,8 +116,17 @@ type gipProject struct {
 
 ## Testing
 
-Tests live alongside source (`_test.go`). `lib/core/stubs_test.go` provides `mockGitWrapper` with a configurable `result runcmdResult` field; set it to override the default empty-success response.
+Tests live alongside source (`_test.go`).
 
-`cmd/gip/tracker_test.go` and `cmd/gip/utils_test.go` test infrastructure independently of the CLI. Integration tests in `cmd/gip/main_test.go` use `cli.App.RunContext` or temp directories with real git repos.
+`lib/core`: `stubs_test.go` provides `mockGitWrapper` (records `requests`; answers from `results` in order, then `result`, else an empty success), `newTestGit(t, mock)` (GitCommands with output captured in memory) and the `success`/`failure` result builders. `TestMain` (`testmain_test.go`) isolates the real git from the developer's configuration.
+
+`cmd/gip`: `testmain_test.go` holds the shared infrastructure:
+- `TestMain` isolates the environment (`GIT_CONFIG_GLOBAL=os.DevNull`, `GIT_CONFIG_NOSYSTEM`, fixed identity, empty `HOME`, no `GIP_FILE`/`NO_COLOR`/`FORCE_COLOR`) and builds the gip binary **once** (`gipBinary(t)`).
+- `installFakeGit(t, fakeGitRules{...})`: the test binary itself, linked as `git` first in `PATH`, answers per subcommand (stdout, stderr, exit, sleep, or `Real` to pass through to the real git) and logs every run; `calls(t, sub)` and `maxConcurrent(t, sub)` let tests check what ran, where, and in parallel. Portable (no shell scripts), no wall-clock oracle.
+- `writeConfig(t, path, gipProject...)` / `makeConfig(t, path, dirs...)` / `project(name, dir)` write configurations with the YAML encoder.
+- `runGipIn`, `expectExit(t, code, args...)` (exact exit status), `decodeCommandJSON`, `mustProject`, `projectsByName` (typed JSON: `commandOutputJSON`, `projectJSON`), `runGit` (real git, never the fake).
+- `withTestGlobals(t)` resets the package globals (`ui`, `strictMode`, `quietMode`, ...) and restores them at the end of the test; `newTestTracker` (`tracker_test.go`) writes the summary/JSON to a buffer (`tracker.out`).
+
+`go test ./...` covers in-process code only; the binary runs in subprocesses. `GIP_E2E_COVERDIR=<dir> go test -mod vendor ./cmd/gip` builds it with `-cover` and collects its coverage there (`go tool covdata percent -i=<dir>`). `.sdlc/check` runs the suite with `-race`.
 
 Version variables (`core.Version`, `core.GitCommit`, `core.BuildTime`) are injected via `-ldflags` at build time; their zero values are empty strings, which is fine for tests.

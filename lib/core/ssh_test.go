@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"testing"
 )
@@ -19,7 +20,7 @@ func TestSSHCommand_Default(t *testing.T) {
 	g := newTestGitWrapper(t)
 	t.Setenv("GIT_SSH_COMMAND", "")
 	t.Setenv("GIT_SSH", "")
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	if got := g.sshCommand(context.Background(), t.TempDir()); got != "ssh -o BatchMode=yes" {
 		t.Errorf("sshCommand = %q, want default", got)
@@ -47,14 +48,14 @@ func TestSSHCommand_PreservesCoreSSHCommand(t *testing.T) {
 	g := newTestGitWrapper(t)
 	t.Setenv("GIT_SSH_COMMAND", "")
 	t.Setenv("GIT_SSH", "")
-	t.Setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	dir := t.TempDir()
 	for _, args := range [][]string{
 		{"init", "-q", dir},
 		{"-C", dir, "config", "core.sshCommand", "ssh -i ~/.ssh/work_key"},
 	} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		if out, err := exec.Command(g.git, args...).CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
 		}
 	}

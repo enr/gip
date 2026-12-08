@@ -1,83 +1,217 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
+	"sync"
 	"testing"
 )
 
-func TestTracker_Counts(t *testing.T) {
-	tr := newTracker(4)
+// newTestTracker is a tracker writing its output to a buffer, without TTY
+// features, and with the package globals reset for the test.
+func newTestTracker(t *testing.T, total int) (*tracker, *bytes.Buffer) {
+	t.Helper()
+	withTestGlobals(t)
+	var out bytes.Buffer
+	tr := newTracker(total)
+	tr.out, tr.tty, tr.colorTTY = &out, false, false
+	return tr, &out
+}
+
+func TestTracker_Counts_ByStatus(t *testing.T) {
+	tr, _ := newTestTracker(t, 4)
 	tr.record(opResult{project: "a", status: opOK})
 	tr.record(opResult{project: "b", status: opOK})
 	tr.record(opResult{project: "c", status: opError, err: errors.New("boom")})
-	tr.record(opResult{project: "d", status: opSkipped, reason: "pull_policy: never"})
+	tr.record(opResult{project: "d", status: opSkipped, reason: reasonPullNever})
 
-	errs := tr.errors()
-	if len(errs) != 1 {
-		t.Fatalf("expected 1 error, got %d", len(errs))
-	}
-	if _, ok := errs["c"]; !ok {
-		t.Error("expected error for project 'c'")
-	}
-
-	var okCount, errCount, skipCount int
-	for _, r := range tr.results {
-		switch r.status {
-		case opOK:
-			okCount++
-		case opError:
-			errCount++
-		case opSkipped:
-			skipCount++
-		}
-	}
-	if okCount != 2 || errCount != 1 || skipCount != 1 {
-		t.Fatalf("counts: ok=%d err=%d skip=%d; want 2/1/1", okCount, errCount, skipCount)
+	n := tr.counts()
+	if n.ok != 2 || n.errors != 1 || n.skipped != 1 || n.skippedBy[skipProtected] != 1 {
+		t.Errorf("counts = %+v, want ok 2, errors 1, skipped 1 (protected 1)", n)
 	}
 }
 
-func TestTracker_ErrorsMap(t *testing.T) {
-	tr := newTracker(2)
+func TestTracker_Errors_OnlyFailedProjects(t *testing.T) {
+	tr, _ := newTestTracker(t, 2)
 	e1 := errors.New("timeout")
 	tr.record(opResult{project: "x", status: opError, err: e1})
 	tr.record(opResult{project: "y", status: opOK})
 
 	m := tr.errors()
-	if len(m) != 1 {
-		t.Fatalf("want 1 error entry, got %d", len(m))
-	}
-	if m["x"] != e1 {
-		t.Errorf("wrong error for 'x': %v", m["x"])
+	if len(m) != 1 || m["x"] != e1 {
+		t.Errorf("errors() = %v, want only x: %v", m, e1)
 	}
 }
 
-func TestProgressBar(t *testing.T) {
+func TestTracker_Record_ConcurrentCallsKeepEveryResult(t *testing.T) {
+	const n = 200
+	tr, _ := newTestTracker(t, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			status := opOK
+			if i%4 == 0 {
+				status = opError
+			}
+			tr.record(opResult{project: fmt.Sprintf("p%03d", i), status: status, err: errors.New("e")})
+		}(i)
+	}
+	wg.Wait()
+	if c := tr.counts(); len(tr.results) != n || c.ok != n*3/4 || c.errors != n/4 {
+		t.Errorf("after %d concurrent records: %d results, counts %+v", n, len(tr.results), c)
+	}
+}
+
+func TestProgressLine(t *testing.T) {
 	cases := []struct {
-		done, total, width int
-		wantFilled         int
+		done, total int
+		wantFilled  int
+		wantCount   string
 	}{
-		{0, 10, 20, 0},
-		{5, 10, 20, 10},
-		{10, 10, 20, 20},
-		{1, 4, 20, 5},
+		{0, 10, 0, "0/10 (0%)"},
+		{5, 10, 10, "5/10 (50%)"},
+		{10, 10, 20, "10/10 (100%)"},
+		{1, 4, 5, "1/4 (25%)"},
+		{0, 0, 0, "0/0 (0%)"},    // nothing to do: no division by zero
+		{3, 2, 20, "3/3 (100%)"}, // extra results (per-branch) never overflow the bar
 	}
 	for _, tc := range cases {
-		filled := tc.done * tc.width / tc.total
-		bar := strings.Repeat("█", filled) + strings.Repeat("░", tc.width-filled)
-		if len([]rune(bar)) != tc.width {
-			t.Errorf("bar length %d, want %d", len([]rune(bar)), tc.width)
+		line := progressLine(tc.done, tc.total, "proj")
+		bar := line[strings.Index(line, "[")+1 : strings.Index(line, "]")]
+		if n := len([]rune(bar)); n != progressBarWidth {
+			t.Errorf("progressLine(%d, %d): bar has %d cells, want %d", tc.done, tc.total, n, progressBarWidth)
 		}
-		if strings.Count(bar, "█") != tc.wantFilled {
-			t.Errorf("filled blocks %d, want %d (bar=%q)", strings.Count(bar, "█"), tc.wantFilled, bar)
+		if got := strings.Count(bar, "█"); got != tc.wantFilled {
+			t.Errorf("progressLine(%d, %d): %d filled cells, want %d (%q)", tc.done, tc.total, got, tc.wantFilled, line)
+		}
+		if !strings.HasSuffix(line, "] "+tc.wantCount+" — proj") {
+			t.Errorf("progressLine(%d, %d) = %q, want it to end with %q", tc.done, tc.total, line, tc.wantCount+" — proj")
 		}
 	}
 }
 
-func TestIsTTY_Pipe(t *testing.T) {
-	// os.Stdin in a test process is typically a pipe, not a TTY.
-	// Verify that isTTY returns false for it (not a character device).
-	// We can't guarantee stdin is a pipe in all CI environments, so we only
-	// assert the function does not panic and returns a bool.
-	_ = isTTY(nil) // should not panic when stat fails
+func TestIsTTY_NonTerminals_ReturnFalse(t *testing.T) {
+	if isTTY(nil) {
+		t.Error("isTTY(nil) = true, want false")
+	}
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	if isTTY(w) {
+		t.Error("isTTY(pipe) = true, want false")
+	}
+	f, err := os.CreateTemp(t.TempDir(), "out")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if isTTY(f) {
+		t.Error("isTTY(regular file) = true, want false")
+	}
+}
+
+// summaryTracker has one result of each kind: ok, failed, missing, filtered.
+func summaryTracker(t *testing.T) (*tracker, *bytes.Buffer) {
+	t.Helper()
+	tr, out := newTestTracker(t, 4)
+	tr.record(opResult{project: "ok", status: opOK})
+	tr.record(opResult{project: "bad", status: opError, err: errors.New("exit status 1")})
+	tr.record(opResult{project: "gone", status: opSkipped, reason: reasonDirMissing})
+	tr.record(opResult{project: "clean", status: opSkipped, reason: "not dirty"})
+	return tr, out
+}
+
+func TestPrintSummary_CountsAndSkipNotes(t *testing.T) {
+	tr, out := summaryTracker(t)
+	tr.printSummary(false, false)
+
+	s := out.String()
+	if !strings.Contains(s, "OK: 1   Errors: 1   Skipped: 2 (missing 1, filtered 1)   Duration:") {
+		t.Errorf("want the summary line with the split skipped count:\n%s", s)
+	}
+	if !strings.Contains(s, "  missing: gone ("+reasonDirMissing+")") {
+		t.Errorf("want a note for the missing project:\n%s", s)
+	}
+	for _, unwanted := range []string{"── Errors", "── Skipped", "DRY-RUN", "\x1b["} {
+		if strings.Contains(s, unwanted) {
+			t.Errorf("unexpected %q in the summary:\n%s", unwanted, s)
+		}
+	}
+}
+
+func TestPrintSummary_ErrorsLast_ListsOnlyFailedProjects(t *testing.T) {
+	tr, out := summaryTracker(t)
+	tr.printSummary(true, false)
+
+	s := out.String()
+	section := strings.Index(s, "── Errors")
+	if section < 0 || !strings.Contains(s[section:], "[ERR] bad — exit status 1") {
+		t.Fatalf("want an Errors section with bad:\n%s", s)
+	}
+	if strings.Contains(s[section:], "ok") || strings.Contains(s[section:], "gone") {
+		t.Errorf("the Errors section must list only failed projects:\n%s", s)
+	}
+}
+
+func TestPrintSummary_ShowSkipped_ReplacesNotesWithFullList(t *testing.T) {
+	tr, out := summaryTracker(t)
+	tr.printSummary(false, true)
+
+	s := out.String()
+	for _, want := range []string{"[SKIP] gone — " + reasonDirMissing, "[SKIP] clean — not dirty"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("want %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "  missing:") {
+		t.Errorf("skip notes printed with --show-skipped:\n%s", s)
+	}
+}
+
+func TestPrintSummary_NoopAddsDryRunNote(t *testing.T) {
+	tr, out := newTestTracker(t, 0)
+	noopMode = true
+	tr.printSummary(false, false)
+	if !strings.Contains(out.String(), "DRY-RUN — no operations performed") {
+		t.Errorf("want the dry-run note:\n%s", out)
+	}
+}
+
+func TestPrintJSON_Envelope(t *testing.T) {
+	tr, out := summaryTracker(t)
+	tr.printJSON("status", nil)
+
+	var env commandOutputJSON
+	if err := json.Unmarshal(out.Bytes(), &env); err != nil {
+		t.Fatalf("invalid JSON: %v\n%s", err, out)
+	}
+	if env.SchemaVersion != jsonSchemaVersion || env.Command != "status" || env.Timestamp == "" {
+		t.Errorf("envelope metadata = %d %q %q", env.SchemaVersion, env.Command, env.Timestamp)
+	}
+	var names []string
+	for _, p := range env.Projects {
+		names = append(names, p.Name)
+	}
+	if got := strings.Join(names, ","); got != "bad,clean,gone,ok" {
+		t.Errorf("projects = %s, want sorted by name: bad,clean,gone,ok", got)
+	}
+	s := env.Summary
+	if s.Total != 4 || s.OK != 1 || s.Errors != 1 || s.Skipped != 2 || s.SkippedBy[skipMissing] != 1 || s.SkippedBy[skipFiltered] != 1 {
+		t.Errorf("summary = %+v", s)
+	}
+	if env.Warnings == nil || len(env.Warnings) != 0 {
+		t.Errorf(`warnings = %#v, want [] (never null)`, env.Warnings)
+	}
+	if !strings.Contains(out.String(), `"warnings": []`) {
+		t.Errorf(`want "warnings": [] in the output:\n%s`, out)
+	}
 }

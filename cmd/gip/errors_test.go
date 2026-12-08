@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -36,46 +35,60 @@ func TestErrorHint(t *testing.T) {
 	}
 }
 
-// TestActionableErrors checks that the errors a user meets first say what to
-// do: unexpected arguments, git missing from PATH, missing directories.
-func TestActionableErrors(t *testing.T) {
-	root := t.TempDir()
-	binPath := buildBinary(t, root)
-	t.Setenv("GIP_FILE", "")
+// actionableFixture is a configuration with a missing directory ("gone") and
+// a directory that is not a repository ("notgit").
+func actionableFixture(t *testing.T) (root, cfg, notGit string) {
+	t.Helper()
+	root = t.TempDir()
+	notGit = filepath.Join(root, "notgit")
+	makeDir(t, notGit)
+	cfg = writeConfig(t, filepath.Join(root, "gip.yml"),
+		gipProject{Name: "gone", LocalPath: filepath.Join(root, "gone"), Repository: "x"},
+		gipProject{Name: "notgit", LocalPath: notGit, Repository: "x"})
+	return root, cfg, notGit
+}
 
-	notGit := filepath.Join(root, "notgit")
-	if err := os.MkdirAll(notGit, 0755); err != nil {
-		t.Fatal(err)
-	}
-	cfg := filepath.Join(root, "gip.yml")
-	content := "- name: gone\n  local_path: " + filepath.Join(root, "gone") + "\n  repository: x\n" +
-		"- name: notgit\n  local_path: " + notGit + "\n  repository: x\n"
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-
+// The errors a user meets first say what to do.
+func TestActionableErrors_UnexpectedArgumentSuggestsTag(t *testing.T) {
+	_, cfg, _ := actionableFixture(t)
 	for _, cmd := range []string{"status", "statusfull", "list", "pull", "fetch", "branch", "releases", "check"} {
-		_, stderr, code := runGip(t, binPath, "-f", cfg, cmd, "frontend")
-		if code != exitUsage || !strings.Contains(stderr, `unexpected argument "frontend"`) || !strings.Contains(stderr, "--tag") {
-			t.Errorf("gip %s frontend: exit %d\n%s", cmd, code, stderr)
-		}
+		t.Run(cmd, func(t *testing.T) {
+			r := expectExit(t, exitUsage, "-f", cfg, cmd, "frontend")
+			if !strings.Contains(r.stderr, `unexpected argument "frontend"`) || !strings.Contains(r.stderr, "--tag") {
+				t.Errorf("want the argument named and --tag suggested:\n%s", r)
+			}
+		})
 	}
+}
 
-	_, stderr, _ := runGip(t, binPath, "-f", cfg, "status")
-	if !strings.Contains(stderr, "gone: "+filepath.Join(root, "gone")+" does not exist (clone it with 'gip pull --all'") {
-		t.Errorf("missing directory warning:\n%s", stderr)
-	}
-	if !strings.Contains(stderr, "notgit: "+notGit+" is not a git repository") {
-		t.Errorf("not a repository warning:\n%s", stderr)
-	}
-	_, stderr, _ = runGip(t, binPath, "-f", cfg, "-m", "status")
-	if strings.Contains(stderr, "does not exist") {
-		t.Errorf("-m must hide the warning:\n%s", stderr)
-	}
+func TestActionableErrors_MissingAndNonGitDirectoriesExplained(t *testing.T) {
+	root, cfg, notGit := actionableFixture(t)
+	installFakeGit(t, nil)
 
+	r := expectExit(t, exitOK, "-f", cfg, "status")
+	if want := "gone: " + filepath.Join(root, "gone") + " does not exist (clone it with 'gip pull --all'"; !strings.Contains(r.stderr, want) {
+		t.Errorf("want %q:\n%s", want, r)
+	}
+	if want := "notgit: " + notGit + " is not a git repository"; !strings.Contains(r.stderr, want) {
+		t.Errorf("want %q:\n%s", want, r)
+	}
+}
+
+func TestActionableErrors_IgnoreMissingHidesWarning(t *testing.T) {
+	_, cfg, _ := actionableFixture(t)
+	installFakeGit(t, nil)
+
+	if r := expectExit(t, exitOK, "-f", cfg, "-m", "status"); strings.Contains(r.stderr, "does not exist") {
+		t.Errorf("-m must hide the missing directory warning:\n%s", r)
+	}
+}
+
+func TestActionableErrors_GitNotInPath(t *testing.T) {
+	root, cfg, _ := actionableFixture(t)
 	t.Setenv("PATH", root) // no git here
-	_, stderr, code := runGip(t, binPath, "-f", cfg, "status")
-	if code != exitFailure || !strings.Contains(stderr, "git executable not found in PATH: install git") {
-		t.Errorf("git missing: exit %d\n%s", code, stderr)
+
+	r := expectExit(t, exitFailure, "-f", cfg, "status")
+	if !strings.Contains(r.stderr, "git executable not found in PATH: install git") {
+		t.Errorf("want the install hint:\n%s", r)
 	}
 }
