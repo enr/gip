@@ -1,26 +1,11 @@
 package main
 
 import (
-	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
-
-func runGit(t *testing.T, dir string, args ...string) string {
-	t.Helper()
-	cmd := exec.Command("git", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(),
-		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
-	}
-	return string(out)
-}
 
 // setupBranchRepo creates a clone whose branches rel (behind), dev (ahead) and
 // main (checked out) track an origin, and returns its path.
@@ -52,83 +37,84 @@ func setupBranchRepo(t *testing.T, root string) string {
 	return repo
 }
 
-func TestBranchesStatusAndPull(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+// branchProject is the project of setupBranchRepo with extra branches.
+func branchFixture(t *testing.T, branches ...string) (repo, cfg string) {
+	t.Helper()
+	requireGit(t)
 	root := t.TempDir()
-	repo := setupBranchRepo(t, root)
-	binPath := buildBinary(t, root)
-	cfg := filepath.Join(root, ".gip")
-	content := fmt.Sprintf("- name: with\n  local_path: %s\n  repository: \"https://example.com/a.git\"\n  branches: [rel, dev, nope]\n"+
-		"- name: without\n  local_path: %s\n  repository: \"https://example.com/b.git\"\n", repo, repo)
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
+	repo = setupBranchRepo(t, root)
+	p := project("with", repo)
+	p.Branches = branches
+	return repo, writeConfig(t, filepath.Join(root, ".gip"), p)
+}
 
-	out, err := exec.Command(binPath, "-f", cfg, "status").CombinedOutput()
-	if err != nil {
-		t.Fatalf("status failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "[rel]  ↓1") || !strings.Contains(string(out), "[dev]  ↑1") {
-		t.Fatalf("expected per-branch sync lines:\n%s", out)
-	}
+func revParse(t *testing.T, repo, ref string) string {
+	t.Helper()
+	return strings.TrimSpace(runGit(t, repo, "rev-parse", ref))
+}
 
-	// -j 1: both projects share the same repo, and concurrent "git pull" runs
-	// race on FETCH_HEAD (fatal with pull.rebase=true: "Cannot rebase onto
-	// multiple branches").
-	out, err = exec.Command(binPath, "-f", cfg, "pull", "-j", "1").CombinedOutput()
-	if err != nil {
-		t.Fatalf("pull failed: %v\n%s", err, out)
-	}
-	if !strings.Contains(string(out), "Errors: 0") {
-		t.Fatalf("expected no errors (ahead-only branch must be skipped, not failed):\n%s", out)
-	}
-	if got := runGit(t, repo, "rev-parse", "rel"); got != runGit(t, repo, "rev-parse", "origin/rel") {
-		t.Fatalf("rel was not fast-forwarded")
-	}
-	if cur := strings.TrimSpace(runGit(t, repo, "branch", "--show-current")); cur != "main" {
-		t.Fatalf("current branch changed to %q", cur)
+func TestStatus_ExtraBranches_ReportsSyncPerBranch(t *testing.T) {
+	_, cfg := branchFixture(t, "rel", "dev", "nope")
+
+	r := expectExit(t, exitOK, "-f", cfg, "status")
+	for _, want := range []string{"[rel]  ↓1", "[dev]  ↑1"} {
+		if !strings.Contains(r.stdout, want) {
+			t.Errorf("want %q in the status output:\n%s", want, r)
+		}
 	}
 }
 
-func TestBranchesAbsentKeepsBehaviour(t *testing.T) {
+func TestPull_ExtraBranches_FastForwardsBehindAndSkipsAhead(t *testing.T) {
+	repo, cfg := branchFixture(t, "rel", "dev")
+	devBefore := revParse(t, repo, "dev")
+
+	r := expectExit(t, exitOK, "-f", cfg, "pull")
+	if !strings.Contains(r.stdout, "Errors: 0") {
+		t.Errorf("ahead-only branch must be skipped, not failed:\n%s", r)
+	}
+	if got, want := revParse(t, repo, "rel"), revParse(t, repo, "origin/rel"); got != want {
+		t.Errorf("rel not fast-forwarded: %s, want %s", got, want)
+	}
+	if got := revParse(t, repo, "dev"); got != devBefore {
+		t.Errorf("dev (ahead) moved from %s to %s", devBefore, got)
+	}
+	if cur := strings.TrimSpace(runGit(t, repo, "branch", "--show-current")); cur != "main" {
+		t.Errorf("current branch changed to %q", cur)
+	}
+}
+
+func TestExtraBranches_NoneConfigured_Empty(t *testing.T) {
 	p := gipProject{}
 	if got := p.extraBranches("main"); len(got) != 0 {
-		t.Fatalf("expected no extra branches, got %v", got)
+		t.Fatalf("want no extra branches, got %v", got)
 	}
-	p = gipProject{Branches: []string{"main", " rel ", "rel", "", "-x", "dev"}}
-	got := p.extraBranches("main")
-	if strings.Join(got, ",") != "rel,dev" {
-		t.Fatalf("got %v", got)
+}
+
+func TestExtraBranches_DropsCurrentDuplicatesBlanksAndOptions(t *testing.T) {
+	p := gipProject{Branches: []string{"main", " rel ", "rel", "", "-x", "dev"}}
+	if got, want := p.extraBranches("main"), []string{"rel", "dev"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("extraBranches(main) = %v, want %v", got, want)
 	}
 }
 
 // The --behind/--ahead filters must be evaluated per extra branch, not on the
 // checked-out branch (which pull has just updated, or which is in sync).
-func TestBranchesPullBehindFilter(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+func TestPull_BehindFilter_AppliedPerExtraBranch(t *testing.T) {
+	requireGit(t)
 	root := t.TempDir()
 	repo := setupBranchRepo(t, root)
 	// hot tracks origin/rel: the upstream name differs from the local one.
 	runGit(t, repo, "branch", "hot", "rel")
 	runGit(t, repo, "branch", "-q", "-u", "origin/rel", "hot")
-	binPath := buildBinary(t, root)
-	cfg := filepath.Join(root, ".gip")
-	content := fmt.Sprintf("- name: with\n  local_path: %s\n  repository: \"https://example.com/a.git\"\n  branches: [rel, dev, hot]\n", repo)
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.Command(binPath, "-f", cfg, "pull", "--behind").CombinedOutput()
-	if err != nil {
-		t.Fatalf("pull --behind failed: %v\n%s", err, out)
-	}
-	if got := runGit(t, repo, "rev-parse", "rel"); got != runGit(t, repo, "rev-parse", "origin/rel") {
-		t.Fatalf("rel (behind) was not fast-forwarded by pull --behind:\n%s", out)
-	}
-	if got := runGit(t, repo, "rev-parse", "hot"); got != runGit(t, repo, "rev-parse", "origin/rel") {
-		t.Fatalf("hot was not fast-forwarded from its upstream origin/rel:\n%s", out)
+	p := project("with", repo)
+	p.Branches = []string{"rel", "dev", "hot"}
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), p)
+
+	expectExit(t, exitOK, "-f", cfg, "pull", "--behind")
+	want := revParse(t, repo, "origin/rel")
+	for _, b := range []string{"rel", "hot"} {
+		if got := revParse(t, repo, b); got != want {
+			t.Errorf("%s (behind origin/rel) not fast-forwarded by pull --behind: %s, want %s", b, got, want)
+		}
 	}
 }

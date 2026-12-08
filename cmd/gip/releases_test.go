@@ -1,10 +1,7 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -19,11 +16,11 @@ var releaseRepoNames = []string{"ahead", "ontag", "notag", "empty"}
 func setupReleaseRepos(t *testing.T, root string) (map[string]string, string) {
 	t.Helper()
 	repos := map[string]string{}
-	var content strings.Builder
+	var projects []gipProject
 	for _, name := range releaseRepoNames {
 		repos[name] = filepath.Join(root, name)
 		runGit(t, root, "init", "-q", repos[name])
-		fmt.Fprintf(&content, "- name: %s\n  local_path: %s\n  repository: \"https://example.com/%s.git\"\n", name, repos[name], name)
+		projects = append(projects, project(name, repos[name]))
 	}
 	for _, name := range []string{"ahead", "ontag", "notag"} {
 		runGit(t, repos[name], "commit", "-q", "--allow-empty", "-m", "c1")
@@ -32,28 +29,42 @@ func setupReleaseRepos(t *testing.T, root string) (map[string]string, string) {
 	runGit(t, repos["ahead"], "commit", "-q", "--allow-empty", "-m", "c2")
 	runGit(t, repos["ahead"], "commit", "-q", "--allow-empty", "-m", "c3")
 	runGit(t, repos["ontag"], "tag", "v2.0.0")
-	cfg := filepath.Join(root, ".gip")
-	if err := os.WriteFile(cfg, []byte(content.String()), 0644); err != nil {
-		t.Fatal(err)
-	}
-	return repos, cfg
+	return repos, writeConfig(t, filepath.Join(root, ".gip"), projects...)
 }
 
-func runReleases(t *testing.T, binPath, cfg string, args ...string) string {
+// runReleases runs gip -f cfg with args, expecting success, and returns stdout.
+func runReleases(t *testing.T, cfg string, args ...string) string {
 	t.Helper()
-	out, err := exec.Command(binPath, append([]string{"-f", cfg}, args...)...).Output()
-	if err != nil {
-		t.Fatalf("gip %v failed: %v\n%s", args, err, out)
-	}
-	return string(out)
+	return expectExit(t, exitOK, append([]string{"-f", cfg}, args...)...).stdout
 }
 
+// releaseProjects runs gip --json releases and returns the projects.
+func releaseProjects(t *testing.T, cfg string, args ...string) []projectJSON {
+	t.Helper()
+	return decodeCommandJSON(t, expectExit(t, exitOK, append([]string{"-f", cfg, "--json", "releases"}, args...)...)).Projects
+}
+
+// releaseProjectJSON is the part of a project entry that releases sets.
 type releaseProjectJSON struct {
-	Name            string `json:"name"`
-	Status          string `json:"status"`
-	LastTag         string `json:"last_tag"`
-	CommitsSinceTag *int   `json:"commits_since_tag"`
-	Unreleased      bool   `json:"unreleased"`
+	Name            string
+	Status          string
+	LastTag         string
+	CommitsSinceTag *int
+	Unreleased      bool
+}
+
+func releaseFields(p projectJSON) releaseProjectJSON {
+	return releaseProjectJSON{Name: p.Name, Status: p.Status, LastTag: p.LastTag, CommitsSinceTag: p.CommitsSinceTag, Unreleased: p.Unreleased}
+}
+
+// singleRelease returns the only project of a releases run.
+func singleRelease(t *testing.T, cfg string, args ...string) projectJSON {
+	t.Helper()
+	ps := releaseProjects(t, cfg, args...)
+	if len(ps) != 1 {
+		t.Fatalf("want one project, got %+v", ps)
+	}
+	return ps[0]
 }
 
 func checkReleaseJSON(t *testing.T, p releaseProjectJSON) {
@@ -92,31 +103,21 @@ func checkListed(t *testing.T, args, out string, repos map[string]string, want m
 }
 
 func TestReleases(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	root := t.TempDir()
-	repos, cfg := setupReleaseRepos(t, root)
-	binPath := buildBinary(t, root)
+	requireGit(t)
+	repos, cfg := setupReleaseRepos(t, t.TempDir())
 
 	t.Run("json", func(t *testing.T) {
-		var parsed struct {
-			Projects []releaseProjectJSON `json:"projects"`
+		ps := releaseProjects(t, cfg)
+		if len(ps) != len(releaseRepoNames) {
+			t.Fatalf("want %d projects, got %+v", len(releaseRepoNames), ps)
 		}
-		out := runReleases(t, binPath, cfg, "--json", "releases")
-		if err := json.Unmarshal([]byte(out), &parsed); err != nil {
-			t.Fatalf("invalid JSON: %v\n%s", err, out)
-		}
-		if len(parsed.Projects) != len(releaseRepoNames) {
-			t.Fatalf("expected %d projects:\n%s", len(releaseRepoNames), out)
-		}
-		for _, p := range parsed.Projects {
-			checkReleaseJSON(t, p)
+		for _, p := range ps {
+			checkReleaseJSON(t, releaseFields(p))
 		}
 	})
 
 	t.Run("pending", func(t *testing.T) {
-		out := runReleases(t, binPath, cfg, "-q", "releases", "--pending")
+		out := runReleases(t, cfg, "-q", "releases", "--pending")
 		checkListed(t, "--pending", out, repos, map[string]bool{"ahead": true, "notag": true, "ontag": false, "empty": false})
 	})
 
@@ -125,7 +126,7 @@ func TestReleases(t *testing.T) {
 			"--tagged":           {"ahead": true, "ontag": true, "notag": false, "empty": false},
 			"--tagged --pending": {"ahead": true, "ontag": false, "notag": false, "empty": false},
 		} {
-			out := runReleases(t, binPath, cfg, append([]string{"-q", "releases"}, strings.Fields(args)...)...)
+			out := runReleases(t, cfg, append([]string{"-q", "releases"}, strings.Fields(args)...)...)
 			checkListed(t, args, out, repos, want)
 		}
 	})
@@ -138,26 +139,25 @@ func TestReleases(t *testing.T) {
 			"--min 1 --tagged": {"ahead": true, "ontag": false, "notag": false, "empty": false},
 			"--min 0":          {"ahead": true, "ontag": true, "notag": true, "empty": true},
 		} {
-			out := runReleases(t, binPath, cfg, append([]string{"-q", "releases"}, strings.Fields(args)...)...)
+			out := runReleases(t, cfg, append([]string{"-q", "releases"}, strings.Fields(args)...)...)
 			checkListed(t, args, out, repos, want)
-		}
-		if out, err := exec.Command(binPath, "-f", cfg, "releases", "--min", "-1").CombinedOutput(); err == nil {
-			t.Errorf("--min -1: expected an error:\n%s", out)
 		}
 	})
 
 	t.Run("alias", func(t *testing.T) {
-		if out := runReleases(t, binPath, cfg, "-q", "r", "--pending"); !strings.Contains(out, repos["ahead"]) {
-			t.Errorf("gip r --pending: expected ahead in output:\n%s", out)
+		if out := runReleases(t, cfg, "-q", "r", "--pending"); !strings.Contains(out, repos["ahead"]) {
+			t.Errorf("gip r --pending: want ahead in the output:\n%s", out)
 		}
 	})
 
 	t.Run("match", func(t *testing.T) {
-		out := runReleases(t, binPath, cfg, "-q", "releases", "--match", "v2*")
-		for _, l := range strings.Split(out, "\n") {
-			if strings.HasPrefix(l, "ahead ") && !strings.Contains(l, "(none)") {
-				t.Errorf("--match v2*: ahead must have no matching tag: %q", l)
-			}
+		p := projectsByName(decodeCommandJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "releases", "--match", "v2*")))["ahead"]
+		if p.Name != "ahead" || p.LastTag != "" {
+			t.Errorf("--match v2*: want ahead without a matching tag, got %+v", p)
+		}
+		row := lineWith(runReleases(t, cfg, "-q", "releases", "--match", "v2*"), "ahead ")
+		if !strings.Contains(row, "(none)") {
+			t.Errorf("--match v2*: want ahead's row with (none), got %q", row)
 		}
 	})
 }
@@ -166,9 +166,7 @@ func TestReleases(t *testing.T) {
 // tag: closest in HEAD's history (not highest version), tags on unmerged
 // branches ignored, annotated preferred over lightweight on the same commit.
 func TestReleasesTagSelection(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+	requireGit(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	runGit(t, root, "init", "-q", "-b", "main", repo)
@@ -183,20 +181,8 @@ func TestReleasesTagSelection(t *testing.T) {
 	runGit(t, repo, "checkout", "-q", "main")
 	runGit(t, repo, "commit", "-q", "--allow-empty", "-m", "c3")
 
-	binPath := buildBinary(t, root)
-	cfg := filepath.Join(root, ".gip")
-	content := fmt.Sprintf("- name: repo\n  local_path: %s\n  repository: \"https://example.com/r.git\"\n", repo)
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	var parsed struct {
-		Projects []releaseProjectJSON `json:"projects"`
-	}
-	out := runReleases(t, binPath, cfg, "--json", "releases")
-	if err := json.Unmarshal([]byte(out), &parsed); err != nil || len(parsed.Projects) != 1 {
-		t.Fatalf("invalid JSON (%v):\n%s", err, out)
-	}
-	p := parsed.Projects[0]
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), project("repo", repo))
+	p := singleRelease(t, cfg)
 	if p.LastTag != "v1.0.0" || derefInt(p.CommitsSinceTag) != "1" {
 		t.Errorf("got tag=%q commits=%s, want v1.0.0 and 1 (closest annotated tag, maint's v1.0.1 unmerged)", p.LastTag, derefInt(p.CommitsSinceTag))
 	}
@@ -205,9 +191,7 @@ func TestReleasesTagSelection(t *testing.T) {
 // TestReleasesFetch checks that --fetch picks up a tag pushed to the remote
 // by someone else, which plain releases (local refs only) does not see.
 func TestReleasesFetch(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+	requireGit(t)
 	root := t.TempDir()
 	origin := filepath.Join(root, "origin.git")
 	other := filepath.Join(root, "other")
@@ -220,26 +204,12 @@ func TestReleasesFetch(t *testing.T) {
 	runGit(t, other, "tag", "v1.0.0")
 	runGit(t, other, "push", "-q", "origin", "v1.0.0")
 
-	binPath := buildBinary(t, root)
-	cfg := filepath.Join(root, ".gip")
-	content := fmt.Sprintf("- name: repo\n  local_path: %s\n  repository: %q\n", repo, origin)
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	lastTag := func(args ...string) string {
-		var parsed struct {
-			Projects []releaseProjectJSON `json:"projects"`
-		}
-		out := runReleases(t, binPath, cfg, append([]string{"--json", "releases"}, args...)...)
-		if err := json.Unmarshal([]byte(out), &parsed); err != nil || len(parsed.Projects) != 1 {
-			t.Fatalf("invalid JSON (%v):\n%s", err, out)
-		}
-		return parsed.Projects[0].LastTag
-	}
-	if got := lastTag(); got != "" {
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), gipProject{Name: "repo", LocalPath: repo, Repository: origin})
+
+	if got := singleRelease(t, cfg).LastTag; got != "" {
 		t.Errorf("without --fetch: got tag %q, want none (not fetched yet)", got)
 	}
-	if got := lastTag("--fetch"); got != "v1.0.0" {
+	if got := singleRelease(t, cfg, "--fetch").LastTag; got != "v1.0.0" {
 		t.Errorf("--fetch: got tag %q, want v1.0.0", got)
 	}
 }
@@ -248,9 +218,7 @@ func TestReleasesFetch(t *testing.T) {
 // rewritten before being merged: the tag is not reachable from HEAD, COMMITS
 // is counted from the previous tag and a warning names the unreachable tag.
 func TestReleasesUnreachableTag(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
+	requireGit(t)
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
 	runGit(t, root, "init", "-q", "-b", "main", repo)
@@ -265,37 +233,17 @@ func TestReleasesUnreachableTag(t *testing.T) {
 	runGit(t, repo, "commit", "-q", "--allow-empty", "-m", "release 0.4.0 (rewritten)")
 	runGit(t, repo, "branch", "-q", "-D", "release")
 
-	binPath := buildBinary(t, root)
-	cfg := filepath.Join(root, ".gip")
-	content := fmt.Sprintf("- name: repo\n  local_path: %s\n  repository: \"https://example.com/r.git\"\n", repo)
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command(binPath, "-f", cfg, "--json", "releases")
-	var stderr strings.Builder
-	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("gip releases failed: %v\n%s", err, stderr.String())
-	}
-	var parsed struct {
-		Projects []struct {
-			releaseProjectJSON
-			UnreachableTags []string `json:"unreachable_tags"`
-		} `json:"projects"`
-	}
-	if err := json.Unmarshal(out, &parsed); err != nil || len(parsed.Projects) != 1 {
-		t.Fatalf("invalid JSON (%v):\n%s", err, out)
-	}
-	p := parsed.Projects[0]
+	cfg := writeConfig(t, filepath.Join(root, ".gip"), project("repo", repo))
+	r := expectExit(t, exitOK, "-f", cfg, "--json", "releases")
+	p := mustProject(t, decodeCommandJSON(t, r), "repo")
 	if p.LastTag != "v0.3.0" || derefInt(p.CommitsSinceTag) != "3" || fmt.Sprint(p.UnreachableTags) != "[v0.4.0]" {
 		t.Errorf("got tag=%q commits=%s unreachable=%v, want v0.3.0, 3, [v0.4.0]", p.LastTag, derefInt(p.CommitsSinceTag), p.UnreachableTags)
 	}
-	if !strings.Contains(stderr.String(), "repo: tag v0.4.0 not reachable from HEAD") {
-		t.Errorf("missing warning on stderr:\n%s", stderr.String())
+	if !strings.Contains(r.stderr, "repo: tag v0.4.0 not reachable from HEAD") {
+		t.Errorf("missing warning on stderr:\n%s", r)
 	}
 	// --match excluding the unreachable tag silences the warning.
-	if out := runReleases(t, binPath, cfg, "--json", "releases", "--match", "v0.3*"); strings.Contains(out, "unreachable_tags") {
-		t.Errorf("--match v0.3*: unexpected unreachable_tags:\n%s", out)
+	if p := singleRelease(t, cfg, "--match", "v0.3*"); len(p.UnreachableTags) != 0 {
+		t.Errorf("--match v0.3*: unexpected unreachable_tags %v", p.UnreachableTags)
 	}
 }

@@ -1,15 +1,10 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
-	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/enr/gip/lib/core"
 )
@@ -24,110 +19,83 @@ func setupFilterRepos(t *testing.T, root string) string {
 	seed := filepath.Join(root, "seed")
 	runGit(t, root, "clone", "-q", origin, seed)
 	runGit(t, seed, "checkout", "-q", "-b", "main")
-	if err := os.WriteFile(filepath.Join(seed, "f"), []byte("1"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(seed, "f"), "1")
 	runGit(t, seed, "add", "f")
 	runGit(t, seed, "commit", "-q", "-m", "c1")
 	runGit(t, seed, "push", "-q", "origin", "main")
 
-	var content string
+	var projects []gipProject
 	for _, name := range []string{"ahead", "stash", "untracked"} {
 		dir := filepath.Join(root, name)
 		runGit(t, root, "clone", "-q", origin, dir)
-		content += fmt.Sprintf("- name: %s\n  local_path: %s\n  repository: \"https://example.com/%s.git\"\n", name, dir, name)
+		projects = append(projects, project(name, dir))
 	}
 	runGit(t, filepath.Join(root, "ahead"), "commit", "-q", "--allow-empty", "-m", "local")
 	stash := filepath.Join(root, "stash")
-	if err := os.WriteFile(filepath.Join(stash, "f"), []byte("2"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(stash, "f"), "2")
 	runGit(t, stash, "stash", "-q")
-	if err := os.WriteFile(filepath.Join(root, "untracked", "new"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
-	cfg := filepath.Join(root, ".gip")
-	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
-		t.Fatal(err)
-	}
-	return cfg
+	writeFile(t, filepath.Join(root, "untracked", "new"), "x")
+	return writeConfig(t, filepath.Join(root, ".gip"), projects...)
 }
 
-// runJSON runs gip --json with args and decodes the projects of the envelope.
-func runJSON(t *testing.T, binPath, cfg string, args ...string) []map[string]interface{} {
+// runJSON runs gip --json with args, expecting success, and indexes the
+// projects of the envelope by name.
+func runJSON(t *testing.T, cfg string, args ...string) map[string]projectJSON {
 	t.Helper()
-	out, err := exec.Command(binPath, append([]string{"-f", cfg, "--json"}, args...)...).Output()
-	if err != nil {
-		t.Fatalf("gip %v failed: %v\n%s", args, err, out)
-	}
-	var env struct {
-		Projects []map[string]interface{} `json:"projects"`
-	}
-	if err := json.Unmarshal(out, &env); err != nil {
-		t.Fatalf("invalid JSON from gip %v: %v\n%s", args, err, out)
-	}
-	return env.Projects
+	return projectsByName(decodeCommandJSON(t, expectExit(t, exitOK, append([]string{"-f", cfg, "--json"}, args...)...)))
 }
 
-func byName(projects []map[string]interface{}) map[string]map[string]interface{} {
-	m := make(map[string]map[string]interface{}, len(projects))
-	for _, p := range projects {
-		m[p["name"].(string)] = p
+// assertProjectStatus checks the status and, when not empty, the reason.
+func assertProjectStatus(t *testing.T, ps map[string]projectJSON, name, status, reason string) {
+	t.Helper()
+	p, ok := ps[name]
+	if !ok {
+		t.Fatalf("%s: not in the output %+v", name, ps)
 	}
-	return m
-}
-
-// TestBranchSyncFiltersUseOrLogic verifies that branch --unsynced matches a
-// repo that is only ahead (not only diverged ones), as the other commands do.
-func TestBranchSyncFiltersUseOrLogic(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	root := t.TempDir()
-	cfg := setupFilterRepos(t, root)
-	binPath := buildBinary(t, root)
-
-	got := byName(runJSON(t, binPath, cfg, "branch", "--unsynced"))
-	if got["ahead"]["status"] != "ok" {
-		t.Fatalf("branch --unsynced: expected ahead-only repo to match, got %v", got["ahead"])
-	}
-	if got["stash"]["status"] != "skipped" || got["stash"]["reason"] != "not ahead or behind" {
-		t.Fatalf("branch --unsynced: expected in-sync repo skipped, got %v", got["stash"])
-	}
-
-	got = byName(runJSON(t, binPath, cfg, "branch", "--behind"))
-	if got["ahead"]["status"] != "skipped" || got["ahead"]["reason"] != "not behind" {
-		t.Fatalf("branch --behind: expected ahead-only repo skipped as not behind, got %v", got["ahead"])
-	}
-	got = byName(runJSON(t, binPath, cfg, "branch", "--ahead"))
-	if got["ahead"]["status"] != "ok" {
-		t.Fatalf("branch --ahead: expected ahead-only repo to match, got %v", got["ahead"])
+	if p.Status != status || (reason != "" && p.Reason != reason) {
+		t.Errorf("%s: got status %q reason %q, want %q %q", name, p.Status, p.Reason, status, reason)
 	}
 }
 
-// TestListDirtyIgnoresStashOnly verifies that list --dirty uses the same notion
-// of "dirty" as the other commands: a stash alone does not count.
-func TestListDirtyIgnoresStashOnly(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not available")
-	}
-	root := t.TempDir()
-	cfg := setupFilterRepos(t, root)
-	binPath := buildBinary(t, root)
+// branch --unsynced matches a repo that is only ahead (not only diverged
+// ones), as the other commands do.
+func TestBranch_SyncFilters_UseOrLogic(t *testing.T) {
+	requireGit(t)
+	cfg := setupFilterRepos(t, t.TempDir())
 
-	got := byName(runJSON(t, binPath, cfg, "list", "--dirty"))
-	if _, ok := got["stash"]; ok {
-		t.Fatalf("list --dirty: stash-only repo must not be listed, got %v", got)
-	}
-	if _, ok := got["untracked"]; !ok {
-		t.Fatalf("list --dirty: repo with untracked files must be listed, got %v", got)
-	}
-	// Consistency with branch --dirty.
-	got = byName(runJSON(t, binPath, cfg, "branch", "--dirty"))
-	if got["stash"]["status"] != "skipped" || got["untracked"]["status"] != "ok" {
-		t.Fatalf("branch --dirty: unexpected results %v", got)
-	}
+	t.Run("--unsynced", func(t *testing.T) {
+		ps := runJSON(t, cfg, "branch", "--unsynced")
+		assertProjectStatus(t, ps, "ahead", "ok", "")
+		assertProjectStatus(t, ps, "stash", "skipped", "not ahead or behind")
+	})
+	t.Run("--behind", func(t *testing.T) {
+		assertProjectStatus(t, runJSON(t, cfg, "branch", "--behind"), "ahead", "skipped", "not behind")
+	})
+	t.Run("--ahead", func(t *testing.T) {
+		assertProjectStatus(t, runJSON(t, cfg, "branch", "--ahead"), "ahead", "ok", "")
+	})
+}
+
+// list --dirty uses the same notion of "dirty" as the other commands: a
+// stash alone does not count.
+func TestDirtyFilter_StashOnlyIsNotDirty(t *testing.T) {
+	requireGit(t)
+	cfg := setupFilterRepos(t, t.TempDir())
+
+	t.Run("list", func(t *testing.T) {
+		names := map[string]bool{}
+		for _, p := range decodeListJSON(t, expectExit(t, exitOK, "-f", cfg, "--json", "list", "--dirty")).Projects {
+			names[p.Name] = true
+		}
+		if names["stash"] || !names["untracked"] {
+			t.Errorf("list --dirty: want untracked listed and stash not, got %v", names)
+		}
+	})
+	t.Run("branch", func(t *testing.T) {
+		ps := runJSON(t, cfg, "branch", "--dirty")
+		assertProjectStatus(t, ps, "stash", "skipped", "not dirty")
+		assertProjectStatus(t, ps, "untracked", "ok", "")
+	})
 }
 
 func TestGitStateFilterSkipReason(t *testing.T) {
@@ -165,70 +133,40 @@ func TestGitStateFilterSkipReason(t *testing.T) {
 	}
 }
 
-// TestListReportsUnreadableRepo verifies that list reports a repository whose
-// state cannot be read instead of showing it as if nothing was wrong.
-func TestListReportsUnreadableRepo(t *testing.T) {
+// list reports a repository whose state cannot be read instead of showing it
+// as if nothing was wrong.
+func TestList_UnreadableRepository_ReportedAsError(t *testing.T) {
 	root := t.TempDir()
-	binPath := buildBinary(t, root)
-	// An empty .git directory: isProjectDir accepts it, git status fails.
 	broken := filepath.Join(root, "broken")
-	makeGitRepo(t, broken)
-	cfg := filepath.Join(root, ".gip")
-	makeConfig(t, cfg, []string{broken})
+	makeGitRepo(t, broken) // an empty .git: gip accepts it, git status fails
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), broken)
+	t.Setenv("GIT_CEILING_DIRECTORIES", root)
 
-	cmd := exec.Command(binPath, "-f", cfg, "--json", "list")
-	cmd.Env = append(os.Environ(), "GIT_CEILING_DIRECTORIES="+root)
-	out, err := cmd.Output()
-	if err == nil {
-		t.Fatalf("expected non-zero exit for an unreadable repository:\n%s", out)
-	}
-	var env listOutputJSON
-	if jerr := json.Unmarshal(out, &env); jerr != nil {
-		t.Fatalf("invalid JSON: %v\n%s", jerr, out)
-	}
+	env := decodeListJSON(t, expectExit(t, exitFailure, "-f", cfg, "--json", "list"))
 	if len(env.Projects) != 1 || env.Projects[0].Error == "" {
-		t.Fatalf("expected the error in the project entry, got %+v", env.Projects)
+		t.Fatalf("want the error in the project entry, got %+v", env.Projects)
 	}
 }
 
-// TestListReportsTimeout verifies that a repository whose git status outlives
-// --timeout is shown as TIMEOUT, with an error naming the timeout rather than
-// the "signal: killed" of the stopped git process.
-func TestListReportsTimeout(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("fake git is a shell script")
-	}
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("git not available")
-	}
+// A repository whose git status outlives --timeout is shown as TIMEOUT, with
+// an error naming the timeout rather than the "signal: killed" of the stopped
+// git process.
+func TestList_HungStatus_ShownAsTimeout(t *testing.T) {
+	requireGit(t)
 	root := t.TempDir()
-	binPath := buildBinary(t, root)
 	repo := filepath.Join(root, "slow")
 	runGit(t, root, "init", "-q", repo)
-	cfg := filepath.Join(root, ".gip")
-	makeConfig(t, cfg, []string{repo})
-	// A git that hangs on status and behaves normally otherwise.
-	fakeDir := filepath.Join(root, "fakebin")
-	if err := os.MkdirAll(fakeDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	script := fmt.Sprintf("#!/bin/sh\nfor a; do [ \"$a\" = status ] && exec sleep 30; done\nexec %q \"$@\"\n", realGit)
-	if err := os.WriteFile(filepath.Join(fakeDir, "git"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	cfg := makeConfig(t, filepath.Join(root, ".gip"), repo)
+	installFakeGit(t, fakeGitRules{"status": {Sleep: 30 * time.Second}, "*": {Real: true}})
 
-	cmd := exec.Command(binPath, "-f", cfg, "list", "--timeout", "1")
-	cmd.Env = append(os.Environ(), "PATH="+fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err == nil {
-		t.Fatalf("expected non-zero exit for a timed out repository:\n%s", stdout.String())
+	r := expectExit(t, exitFailure, "-f", cfg, "list", "--timeout", "1")
+	if r.elapsed > timeoutGuard {
+		t.Errorf("took %v: --timeout=1 not applied", r.elapsed)
 	}
-	if !strings.Contains(stdout.String(), "TIMEOUT") {
-		t.Errorf("expected TIMEOUT in the table, got:\n%s", stdout.String())
+	if !strings.Contains(r.stdout, "TIMEOUT") {
+		t.Errorf("want TIMEOUT in the table:\n%s", r)
 	}
-	if !strings.Contains(stderr.String(), "timed out after 1s") {
-		t.Errorf("expected the timeout in the error, got:\n%s", stderr.String())
+	if !strings.Contains(r.stderr, "timed out after 1s") {
+		t.Errorf("want the timeout in the error:\n%s", r)
 	}
 }

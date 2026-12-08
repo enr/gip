@@ -1,8 +1,6 @@
 package main
 
 import (
-	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,12 +28,11 @@ func TestStrictResult(t *testing.T) {
 	missing := opResult{project: "p", status: opSkipped, reason: reasonDirMissing}
 	filtered := opResult{project: "p", status: opSkipped, reason: "not dirty"}
 
-	strictMode = false
+	withTestGlobals(t)
 	if r := strictResult(missing); r.status != opSkipped {
 		t.Errorf("without --strict a missing directory is skipped, got %v", r.status)
 	}
 	strictMode = true
-	defer func() { strictMode = false }()
 	if r := strictResult(missing); r.status != opError || !strings.Contains(r.err.Error(), "--strict") {
 		t.Errorf("with --strict a missing directory is an error, got %+v", r)
 	}
@@ -64,88 +61,91 @@ func TestCountsSkipDetail(t *testing.T) {
 	}
 }
 
+// exitCodeFixture is a readable repository, a broken one (empty .git) and
+// configurations combining them with a missing directory.
+type exitCodeFixture struct {
+	ok, missing, gone, broken string
+}
+
+func newExitCodeFixture(t *testing.T) exitCodeFixture {
+	t.Helper()
+	root := t.TempDir()
+	repo, broken, gone := filepath.Join(root, "repo"), filepath.Join(root, "broken"), filepath.Join(root, "gone")
+	runGit(t, root, "init", "-q", repo)
+	makeGitRepo(t, broken)
+	t.Setenv("GIT_CEILING_DIRECTORIES", root)
+	p := func(name, dir string) gipProject { return gipProject{Name: name, LocalPath: dir, Repository: "x"} }
+	return exitCodeFixture{
+		ok:      writeConfig(t, filepath.Join(root, "ok.yml"), p("repo", repo)),
+		missing: writeConfig(t, filepath.Join(root, "missing.yml"), p("repo", repo), p("gone", gone)),
+		gone:    writeConfig(t, filepath.Join(root, "gone.yml"), p("gone", gone)),
+		broken:  writeConfig(t, filepath.Join(root, "broken.yml"), p("broken", broken)),
+	}
+}
+
 // TestExitCodes checks the three exit statuses: 0 success, 1 failed projects
 // (or missing ones with --strict), 2 usage and configuration errors.
 func TestExitCodes(t *testing.T) {
-	root := t.TempDir()
-	binPath := buildBinary(t, root)
-	t.Setenv("GIP_FILE", "")
-	t.Setenv("HOME", root)
-
-	repo := filepath.Join(root, "repo")
-	runGit(t, root, "init", "-q", repo)
-	broken := filepath.Join(root, "broken")
-	if err := os.MkdirAll(filepath.Join(broken, ".git"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	write := func(name, content string) string {
-		p := filepath.Join(root, name)
-		if err := os.WriteFile(p, []byte(content), 0644); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	okCfg := write("ok.yml", "- name: repo\n  local_path: "+repo+"\n  repository: x\n")
-	missingCfg := write("missing.yml", "- name: repo\n  local_path: "+repo+"\n  repository: x\n- name: gone\n  local_path: "+filepath.Join(root, "gone")+"\n  repository: x\n")
-	goneCfg := write("gone.yml", "- name: gone\n  local_path: "+filepath.Join(root, "gone")+"\n  repository: x\n")
-	brokenCfg := write("broken.yml", "- name: broken\n  local_path: "+broken+"\n  repository: x\n")
-
+	f := newExitCodeFixture(t)
 	cases := []struct {
 		name string
 		args []string
 		want int
 	}{
-		{"success", []string{"-f", okCfg, "status"}, exitOK},
-		{"missing directory is skipped", []string{"-f", missingCfg, "status"}, exitOK},
-		{"missing directory with --strict", []string{"-f", missingCfg, "--strict", "status"}, exitFailure},
-		{"--strict after the command", []string{"-f", missingCfg, "branch", "--strict"}, exitFailure},
-		{"list with --strict", []string{"-f", missingCfg, "--strict", "list"}, exitFailure},
-		{"check warns about a missing directory", []string{"-f", goneCfg, "check"}, exitOK},
-		{"check with --strict", []string{"-f", goneCfg, "check", "--strict"}, exitFailure},
-		{"failed project", []string{"-f", brokenCfg, "status"}, exitFailure},
+		{"success", []string{"-f", f.ok, "status"}, exitOK},
+		{"missing directory is skipped", []string{"-f", f.missing, "status"}, exitOK},
+		{"missing directory with --strict", []string{"-f", f.missing, "--strict", "status"}, exitFailure},
+		{"--strict after the command", []string{"-f", f.missing, "branch", "--strict"}, exitFailure},
+		{"list with --strict", []string{"-f", f.missing, "--strict", "list"}, exitFailure},
+		{"check warns about a missing directory", []string{"-f", f.gone, "check"}, exitOK},
+		{"check with --strict", []string{"-f", f.gone, "check", "--strict"}, exitFailure},
+		{"failed project", []string{"-f", f.broken, "status"}, exitFailure},
 		{"configuration not found", []string{"status"}, exitUsage},
-		{"configuration file not readable", []string{"-f", filepath.Join(root, "nope.yml"), "status"}, exitUsage},
-		{"bad flag value", []string{"-f", okCfg, "status", "--jobs", "0"}, exitUsage},
-		{"unknown flag", []string{"-f", okCfg, "status", "--nope"}, exitUsage},
-		{"unknown command", []string{"-f", okCfg, "stauts"}, exitUsage},
-		{"missing exec command", []string{"-f", okCfg, "exec"}, exitUsage},
+		{"configuration file not readable", []string{"-f", filepath.Join(t.TempDir(), "nope.yml"), "status"}, exitUsage},
+		{"bad flag value", []string{"-f", f.ok, "status", "--jobs", "0"}, exitUsage},
+		{"unknown flag", []string{"-f", f.ok, "status", "--nope"}, exitUsage},
+		{"unknown command", []string{"-f", f.ok, "stauts"}, exitUsage},
+		{"missing exec command", []string{"-f", f.ok, "exec"}, exitUsage},
+		{"releases --min below zero", []string{"-f", f.ok, "releases", "--min", "-1"}, exitUsage},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			stdout, stderr, code := runGip(t, binPath, tc.args...)
-			if code != tc.want {
-				t.Fatalf("gip %v: exit %d, want %d\nstdout: %s\nstderr: %s", tc.args, code, tc.want, stdout, stderr)
-			}
+			expectExit(t, tc.want, tc.args...)
 		})
 	}
+}
 
-	// The summary splits the skipped projects; --strict reports the missing one as an error.
-	stdout, _, _ := runGip(t, binPath, "-f", missingCfg, "status")
-	if !strings.Contains(stdout, "Skipped: 1 (missing 1)") {
-		t.Errorf("summary must split the skipped count:\n%s", stdout)
+func TestSummary_SplitsSkippedCountByKind(t *testing.T) {
+	f := newExitCodeFixture(t)
+	if r := expectExit(t, exitOK, "-f", f.missing, "status"); !strings.Contains(r.stdout, "Skipped: 1 (missing 1)") {
+		t.Errorf("want the skipped count split by kind:\n%s", r)
 	}
-	stdout, _, _ = runGip(t, binPath, "-f", missingCfg, "--json", "--strict", "status")
-	var env struct {
-		Projects []map[string]interface{} `json:"projects"`
-		Summary  struct {
-			Errors    int            `json:"errors"`
-			Skipped   int            `json:"skipped"`
-			SkippedBy map[string]int `json:"skipped_by"`
-		} `json:"summary"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, stdout)
-	}
-	if env.Summary.Errors != 1 || env.Summary.Skipped != 0 || len(env.Summary.SkippedBy) != 3 {
-		t.Errorf("--strict summary: %+v", env.Summary)
-	}
+}
 
-	stdout, _, _ = runGip(t, binPath, "-f", missingCfg, "--json", "status")
-	if err := json.Unmarshal([]byte(stdout), &env); err != nil {
-		t.Fatalf("invalid JSON: %v\n%s", err, stdout)
+func TestJSON_MissingDirectory_SkippedAsMissing(t *testing.T) {
+	f := newExitCodeFixture(t)
+	env := decodeCommandJSON(t, expectExit(t, exitOK, "-f", f.missing, "--json", "status"))
+	if env.Summary.SkippedBy[skipMissing] != 1 {
+		t.Errorf("summary.skipped_by = %v, want missing: 1", env.Summary.SkippedBy)
 	}
-	if env.Summary.SkippedBy["missing"] != 1 || env.Projects[0]["skip"] != "missing" {
-		t.Errorf("skip kind: summary %+v, projects %v", env.Summary, env.Projects)
+	if p := mustProject(t, env, "gone"); p.Status != "skipped" || p.Skip != skipMissing {
+		t.Errorf("gone: want skipped as %q, got %+v", skipMissing, p)
+	}
+}
+
+func TestJSON_StrictMissingDirectory_CountedAsError(t *testing.T) {
+	f := newExitCodeFixture(t)
+	env := decodeCommandJSON(t, expectExit(t, exitFailure, "-f", f.missing, "--json", "--strict", "status"))
+	if env.Summary.Errors != 1 || env.Summary.Skipped != 0 {
+		t.Errorf("summary = %+v, want errors 1, skipped 0", env.Summary)
+	}
+	for _, k := range skipKinds {
+		if n, ok := env.Summary.SkippedBy[k]; !ok || n != 0 {
+			t.Errorf("summary.skipped_by[%s] = %d (present %v), want 0", k, n, ok)
+		}
+	}
+	if p := mustProject(t, env, "gone"); p.Status != "error" || !strings.Contains(p.Error, "--strict") {
+		t.Errorf("gone: want an error mentioning --strict, got %+v", p)
 	}
 }
 

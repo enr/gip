@@ -76,8 +76,8 @@ for dir in $(find "$LIB_DIR" -mindepth 1 -maxdepth 1 -type d); do
   echo "--- gocyclo"
   diff <(gocyclo -over 10 .) <(printf "")
   cd "$dir"
-  echo "--- go test -cover ./..."
-  go test -mod vendor -cover ./...
+  echo "--- go test -race -cover ./..."
+  go test -mod vendor -race -cover ./...
 done
 
 for dir in $(find "$CMDS_DIR" -mindepth 1 -maxdepth 1 -type d); do
@@ -100,6 +100,6 @@ for dir in $(find "$CMDS_DIR" -mindepth 1 -maxdepth 1 -type d); do
   # we need binaries for some e2e test
   go build -mod vendor -o "${BIN_DIR}/${app_name}" "${REPO_HOST}/${REPO_OWNER}/${REPO_NAME}/cmd/${app_name}"
   cd "$dir"
-  echo "--- go test -cover ./..."
-  go test -mod vendor -cover ./...
+  echo "--- go test -race -cover ./..."
+  go test -mod vendor -race -cover ./...
 done

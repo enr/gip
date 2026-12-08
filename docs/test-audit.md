@@ -8,9 +8,22 @@ Stato misurato al commit `e3a2483`: `go test -mod vendor -count=1 -cover ./...` 
 | `lib/core` | 0,03 s | 86,6 % |
 | `cmd/gip` | 35,3 s | 22,9 % (*la maggior parte dei test esegue il binario in un sottoprocesso: quel codice non viene contato*) |
 
+## Stato delle issue
+
+Le issue di priorità **Alta (T-01…T-05)** e **Media (T-06…T-15)** sono risolte; le **Basse (T-16…T-20)** in buona parte sono state assorbite dalla riscrittura (nomi dei test, commenti storici, messaggi "got/want", `os.Unsetenv`, testdata YAML/JSON confrontati).
+
+| Dopo | `lib/core` | `cmd/gip` |
+|---|---|---|
+| Durata | ~0,1 s | ~20 s (da ~35 s) — binario compilato una volta |
+| Coverage in-process | 86,6 % | 26,1 % (da 22,9 %) |
+| Coverage end-to-end (`GIP_E2E_COVERDIR`) | 83,3 % | **82,3 %** |
+| `-race` | ok | ok |
+
+Verifica per mutazione (codice di produzione alterato temporaneamente, poi ripristinato): `--timeout` ignorato, `--jobs` di default a 1 e barra di avanzamento errata vengono ora tutti rilevati; con la suite precedente passavano.
+
 ---
 
-## 1. Valutazione sintetica
+## 1. Valutazione sintetica (stato iniziale)
 
 **Punteggio complessivo: 68 / 100**
 

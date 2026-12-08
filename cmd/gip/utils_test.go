@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/enr/clui"
 	"github.com/urfave/cli/v2"
 )
 
@@ -19,6 +18,7 @@ func TestProjectPath(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("GIP_TEST_SET", "/base")
+	t.Setenv("GIP_TEST_UNSET", "") // restored at the end of the test
 	os.Unsetenv("GIP_TEST_UNSET")
 
 	cases := []struct {
@@ -82,31 +82,20 @@ func TestRepoProvider(t *testing.T) {
 	}
 }
 
-func TestProjectsListRepoValidation(t *testing.T) {
-	if ui == nil {
-		ui, _ = clui.NewClui(func(u *clui.Clui) {
-			u.VerbosityLevel = clui.VerbosityLevelLow
-		})
-	}
-	f, err := os.CreateTemp("", "gip-test-*.yaml")
-	if err != nil {
-		t.Fatalf("create temp file: %v", err)
-	}
-	defer os.Remove(f.Name())
-	_, _ = f.WriteString("- name: norepo\n  local_path: /tmp/norepo\n")
-	f.Close()
+func TestProjectsList_MissingRepository_LoadsWithWarning(t *testing.T) {
+	withTestGlobals(t)
+	fp := filepath.Join(t.TempDir(), "cfg.yml")
+	writeFile(t, fp, "- name: norepo\n  local_path: /tmp/norepo\n")
 
-	projects, _, err := projectsList(f.Name())
+	projects, warnings, err := projectsList(fp)
 	if err != nil {
 		t.Fatalf("projectsList: %v", err)
 	}
-	if len(projects) != 1 {
-		t.Fatalf("expected 1 project, got %d", len(projects))
+	if len(projects) != 1 || projects[0].Name != "norepo" || projects[0].repoProvider() != "" {
+		t.Fatalf("want norepo loaded without provider, got %+v", projects)
 	}
-	// The test just verifies projectsList succeeds; the warning fires
-	// at load time rather than at list/display time (the core fix).
-	if projects[0].repoProvider() != "" {
-		t.Errorf("expected empty provider for project with no repository, got %q", projects[0].repoProvider())
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "norepo") || !strings.Contains(warnings[0], "repository") {
+		t.Errorf("want one warning naming norepo and its repository, got %q", warnings)
 	}
 }
 
@@ -139,46 +128,43 @@ func TestIsProjectDir(t *testing.T) {
 }
 
 func TestProjectsListDuplicateName(t *testing.T) {
-	if ui == nil {
-		ui, _ = clui.NewClui(func(u *clui.Clui) { u.VerbosityLevel = clui.VerbosityLevelLow })
-	}
-	f, err := os.CreateTemp("", "gip-dup-*.yaml")
-	if err != nil {
-		t.Fatalf("create temp file: %v", err)
-	}
-	defer os.Remove(f.Name())
-	_, _ = f.WriteString("- name: myproject\n  local_path: /tmp/a\n  repository: git@github.com:x/a.git\n" +
-		"- name: myproject\n  local_path: /tmp/b\n  repository: git@github.com:x/b.git\n")
-	f.Close()
+	withTestGlobals(t)
+	fp := writeConfig(t, filepath.Join(t.TempDir(), "dup.yaml"),
+		gipProject{Name: "myproject", LocalPath: "/tmp/a", Repository: "git@github.com:x/a.git"},
+		gipProject{Name: "myproject", LocalPath: "/tmp/b", Repository: "git@github.com:x/b.git"})
 
-	_, _, err = projectsList(f.Name())
+	_, _, err := projectsList(fp)
 	if err == nil {
 		t.Fatal("expected error for duplicate project name, got nil")
 	}
-	if !strings.Contains(err.Error(), f.Name()) {
+	if !strings.Contains(err.Error(), fp) {
 		t.Errorf("error message should contain the config file path, got: %v", err)
 	}
 }
 
-func TestConfigParsingYaml(t *testing.T) {
-	fp := "../../testdata/linux.yaml"
-	projects, _, err := projectsList(fp)
-	if err != nil {
-		t.Errorf("Unexpected error reading %s: %v", fp, err)
+// The YAML and JSON examples of testdata describe the same three projects.
+func TestConfigParsing_YAMLAndJSONEquivalent(t *testing.T) {
+	withTestGlobals(t)
+	load := func(fp string) []gipProject {
+		t.Helper()
+		projects, _, err := projectsList(fp)
+		if err != nil {
+			t.Fatalf("reading %s: %v", fp, err)
+		}
+		if len(projects) != 3 {
+			t.Fatalf("%s: want 3 projects, got %d", fp, len(projects))
+		}
+		for i := range projects {
+			projects[i].baseDir = "" // the files are in the same directory anyway
+		}
+		return projects
 	}
-	if len(projects) != 3 {
-		t.Errorf("In %s expected 3 projects, got %d", fp, len(projects))
+	fromYAML, fromJSON := load("../../testdata/linux.yaml"), load("../../testdata/linux.json")
+	if !reflect.DeepEqual(fromYAML, fromJSON) {
+		t.Errorf("YAML and JSON differ:\nyaml: %+v\njson: %+v", fromYAML, fromJSON)
 	}
-}
-
-func TestConfigParsingJson(t *testing.T) {
-	fp := "../../testdata/linux.json"
-	projects, _, err := projectsList(fp)
-	if err != nil {
-		t.Errorf("Unexpected error reading %s: %v", fp, err)
-	}
-	if len(projects) != 3 {
-		t.Errorf("In %s expected 3 projects, got %d", fp, len(projects))
+	if p := fromYAML[0]; p.Name == "" || p.LocalPath == "" || p.Repository == "" {
+		t.Errorf("first project incomplete: %+v", p)
 	}
 }
 
@@ -251,10 +237,7 @@ func TestFilterByTag(t *testing.T) {
 }
 
 func TestDefaultConfigFileCascade(t *testing.T) {
-	// Initialize ui to avoid panics
-	if ui == nil {
-		ui, _ = clui.NewClui(func(u *clui.Clui) { u.VerbosityLevel = clui.VerbosityLevelLow })
-	}
+	withTestGlobals(t)
 
 	t.Run("GIP_FILE takes precedence over local .gip", func(t *testing.T) {
 		tmpDir := t.TempDir()
@@ -320,20 +303,16 @@ func TestDefaultConfigFileCascade(t *testing.T) {
 }
 
 func TestConfigurationFilePathMissing(t *testing.T) {
-	// Temporarily override HOME to an empty temp dir
-	// so that .gip is not found.
+	// No GIP_FILE, no .gip in the working directory or in the home.
+	withTestGlobals(t)
 	tempHome := t.TempDir()
 	t.Setenv("HOME", tempHome)
-	t.Setenv("USERPROFILE", tempHome) // For Windows if tested there
+	t.Setenv("USERPROFILE", tempHome)
+	t.Setenv("GIP_FILE", "")
+	t.Chdir(t.TempDir())
 
-	// Initialize ui to avoid panics during test
-	if ui == nil {
-		ui, _ = clui.NewClui(func(ui *clui.Clui) {
-			ui.VerbosityLevel = clui.VerbosityLevelLow
-		})
-	}
+	withTestGlobals(t)
 	app := &cli.App{}
-	app.Before = func(c *cli.Context) error { return nil } // just so it's not nil if needed
 
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	c := cli.NewContext(app, fs, nil)
@@ -345,7 +324,7 @@ func TestConfigurationFilePathMissing(t *testing.T) {
 }
 
 func TestProjectsListRejectsUnknownKeys(t *testing.T) {
-	setupTestUI(t)
+	withTestGlobals(t)
 	fp := filepath.Join(t.TempDir(), "cfg.yml")
 	cfg := "- name: a\n  repository: https://example.com/a.git\n  local_path: /tmp/a\n  pull-policy: never\n"
 	if err := os.WriteFile(fp, []byte(cfg), 0644); err != nil {
@@ -358,7 +337,7 @@ func TestProjectsListRejectsUnknownKeys(t *testing.T) {
 }
 
 func TestProjectsListEmptyFile(t *testing.T) {
-	setupTestUI(t)
+	withTestGlobals(t)
 	fp := filepath.Join(t.TempDir(), "cfg.yml")
 	if err := os.WriteFile(fp, nil, 0644); err != nil {
 		t.Fatal(err)
@@ -370,7 +349,7 @@ func TestProjectsListEmptyFile(t *testing.T) {
 }
 
 func TestResolvedPathRelativeToConfig(t *testing.T) {
-	setupTestUI(t)
+	withTestGlobals(t)
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "cfg.yml")
 	cfg := "- name: rel\n  repository: https://example.com/a.git\n  local_path: sub/repo\n" +
@@ -393,14 +372,6 @@ func TestResolvedPathRelativeToConfig(t *testing.T) {
 		if got != want[p.Name] {
 			t.Errorf("%s: resolvedPath = %q, want %q", p.Name, got, want[p.Name])
 		}
-	}
-}
-
-// setupTestUI initialises the package-level ui when a test runs on its own.
-func setupTestUI(t *testing.T) {
-	t.Helper()
-	if ui == nil {
-		ui, _ = clui.NewClui(func(u *clui.Clui) { u.VerbosityLevel = clui.VerbosityLevelLow })
 	}
 }
 
@@ -427,11 +398,7 @@ func TestTrimProject(t *testing.T) {
 }
 
 func TestProjectsListTrimsValues(t *testing.T) {
-	if ui == nil {
-		ui, _ = clui.NewClui(func(u *clui.Clui) {
-			u.VerbosityLevel = clui.VerbosityLevelLow
-		})
-	}
+	withTestGlobals(t)
 	cfg := filepath.Join(t.TempDir(), ".gip")
 	content := "- name: web\n  local_path: \"/tmp/web \"\n  repository: \"https://example.com/web.git \"\n"
 	if err := os.WriteFile(cfg, []byte(content), 0644); err != nil {
