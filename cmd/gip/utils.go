@@ -253,7 +253,7 @@ func validateProject(i int, p gipProject, warn func(format string, args ...inter
 			warn("project %q has invalid branch %q in branches (ignored)", p.Name, b)
 		}
 	}
-	if strings.HasPrefix(p.DefaultBranch, "-") || strings.ContainsAny(p.DefaultBranch, " \t") {
+	if p.defaultBranch() != p.DefaultBranch {
 		warn("project %q has invalid default_branch %q (ignored)", p.Name, p.DefaultBranch)
 	}
 	if p.Repository == "" {

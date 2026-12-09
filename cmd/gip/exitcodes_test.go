@@ -8,14 +8,15 @@ import (
 
 func TestSkipKindOf(t *testing.T) {
 	cases := map[string]skipKind{
-		reasonNotProjectDir: skipMissing,
-		reasonDirMissing:    skipMissing,
-		reasonBranchMissing: skipMissing,
-		reasonPullNever:     skipProtected,
-		reasonUncommitted:   skipProtected,
-		"not behind":        skipFiltered,
-		"not dirty":         skipFiltered,
-		"in sync":           skipFiltered,
+		reasonNotProjectDir:             skipMissing,
+		reasonDirMissing:                skipMissing,
+		reasonBranchMissing:             skipMissing,
+		reasonBaseMissing + ": develop": skipMissing,
+		reasonPullNever:                 skipProtected,
+		reasonUncommitted:               skipProtected,
+		"not behind":                    skipFiltered,
+		"not dirty":                     skipFiltered,
+		"in sync":                       skipFiltered,
 	}
 	for reason, want := range cases {
 		if got := skipKindOf(reason); got != want {

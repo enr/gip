@@ -113,6 +113,7 @@ type unmergedJSON struct {
 	Name           string `json:"name"`
 	Local          bool   `json:"local"`
 	Remote         string `json:"remote,omitempty"`
+	RemoteName     string `json:"remote_name,omitempty"`
 	CheckedOut     bool   `json:"checked_out,omitempty"`
 	UpstreamGone   bool   `json:"upstream_gone,omitempty"`
 	OnlyLocal      bool   `json:"only_local,omitempty"`
@@ -524,7 +525,7 @@ func (r opResult) toJSON() projectJSON {
 		branches := make([]unmergedJSON, 0, len(r.unmerged))
 		for _, b := range r.unmerged {
 			branches = append(branches, unmergedJSON{
-				Name: b.Name, Local: b.Local, Remote: b.Remote, CheckedOut: b.CheckedOut,
+				Name: b.Name, Local: b.Local, Remote: b.Remote, RemoteName: b.RemoteName, CheckedOut: b.CheckedOut,
 				UpstreamGone: b.UpstreamGone, OnlyLocal: b.OnlyLocal(), Ahead: b.Ahead, Behind: b.Behind,
 				Commits: b.Commits, LastCommitDate: b.LastCommit.Format(time.RFC3339), LastCommit: b.LastCommitRelative,
 			})

@@ -20,8 +20,12 @@ type UnmergedBranch struct {
 	// Local is true when the branch exists in the local repository.
 	Local bool
 	// Remote is the remote-tracking branch (e.g. "origin/feature"), empty
-	// when the branch is not on the remote.
+	// when the branch is not on a remote. A local branch may track a branch
+	// of a remote other than the main one (e.g. "upstream/feature").
 	Remote string
+	// RemoteName is the remote of Remote, or of the deleted upstream when
+	// UpstreamGone (e.g. "origin").
+	RemoteName string
 	// CheckedOut is true for the branch checked out in this worktree.
 	CheckedOut bool
 	// UpstreamGone is true for a local branch whose upstream was deleted on
@@ -69,24 +73,28 @@ type UnmergedReport struct {
 // branch does not exist, locally or on the remote.
 var ErrNoBaseBranch = errors.New("base branch not found")
 
-const unmergedRefFormat = "--format=%(refname)%09%(objectname)%09%(upstream)%09%(upstream:track,nobracket)%09%(HEAD)%09%(committerdate:iso-strict)%09%(committerdate:relative)%09%(symref)"
+const unmergedRefFormat = "--format=%(refname)%09%(objectname)%09%(upstream)%09%(upstream:track,nobracket)%09%(HEAD)%09%(committerdate:iso-strict)%09%(committerdate:relative)%09%(symref)%09%(upstream:remotename)%09%(upstream:remoteref)"
 
 // branchRef is one line of for-each-ref with unmergedRefFormat.
 type branchRef struct {
 	ref, sha, upstream, track string
-	head                      bool
-	date                      time.Time
-	relDate                   string
+	// upstreamRemote and upstreamRef are the remote and the branch on it
+	// (refs/heads/x) of upstream
+	upstreamRemote, upstreamRef string
+	head                        bool
+	date                        time.Time
+	relDate                     string
 }
 
 func parseBranchRefs(stdout string) []branchRef {
 	var refs []branchRef
 	for _, line := range strings.Split(stdout, "\n") {
 		f := strings.Split(strings.TrimRight(line, "\r"), "\t")
-		if len(f) < 8 || f[7] != "" { // symbolic refs (origin/HEAD) are aliases
+		if len(f) < 10 || f[7] != "" { // symbolic refs (origin/HEAD) are aliases
 			continue
 		}
-		r := branchRef{ref: f[0], sha: f[1], upstream: f[2], track: f[3], head: f[4] == "*", relDate: f[6]}
+		r := branchRef{ref: f[0], sha: f[1], upstream: f[2], track: f[3], head: f[4] == "*", relDate: f[6],
+			upstreamRemote: f[8], upstreamRef: f[9]}
 		r.date, _ = time.Parse(time.RFC3339, f[5])
 		refs = append(refs, r)
 	}
@@ -176,17 +184,15 @@ func (g *GitCommands) revListCount(ctx context.Context, dirpath string, args ...
 type unmergedScan struct {
 	remote                string
 	localBase, remoteBase string // full ref names, empty when missing
+	baseName              string // base branch name, without remote
 	refs                  map[string]branchRef
 }
 
 // resolveBase picks the base branch: into, else <remote>/HEAD, else main,
-// else master; it must exist locally or on the remote.
+// else master; it must exist locally or on the remote. into may name the
+// remote-tracking branch ("origin/main"), as the report prints it.
 func (s *unmergedScan) resolveBase(into, remoteHead string) error {
-	candidates := []string{into}
-	if into == "" {
-		candidates = []string{remoteHead, "main", "master"}
-	}
-	for _, name := range candidates {
+	for _, name := range s.baseCandidates(into, remoteHead) {
 		if name == "" {
 			continue
 		}
@@ -197,6 +203,7 @@ func (s *unmergedScan) resolveBase(into, remoteHead string) error {
 			s.remoteBase = s.remotePrefix() + name
 		}
 		if s.localBase != "" || s.remoteBase != "" {
+			s.baseName = name
 			return nil
 		}
 	}
@@ -204,6 +211,17 @@ func (s *unmergedScan) resolveBase(into, remoteHead string) error {
 		return fmt.Errorf("%w: %s", ErrNoBaseBranch, into)
 	}
 	return fmt.Errorf("%w: no %s/HEAD, main or master", ErrNoBaseBranch, s.remoteOrDefault())
+}
+
+// baseCandidates lists the names resolveBase tries, in order.
+func (s *unmergedScan) baseCandidates(into, remoteHead string) []string {
+	if into == "" {
+		return []string{remoteHead, "main", "master"}
+	}
+	if name, ok := strings.CutPrefix(into, s.remote+"/"); ok && s.remote != "" {
+		return []string{into, name}
+	}
+	return []string{into}
 }
 
 func (s *unmergedScan) remotePrefix() string { return "refs/remotes/" + s.remote + "/" }
@@ -275,51 +293,55 @@ func (s *unmergedScan) remoteCandidates(names []string, exclude func(string) boo
 	for _, ref := range names {
 		name, ok := strings.CutPrefix(ref, s.remotePrefix())
 		if ok && !paired[ref] && !s.isBase(ref) && !exclude(name) {
-			out = append(out, candidate{branch: UnmergedBranch{Name: name, Remote: strings.TrimPrefix(ref, "refs/remotes/")}, remote: ref})
+			out = append(out, candidate{branch: UnmergedBranch{Name: name, Remote: shortRef(ref), RemoteName: s.remote}, remote: ref})
 		}
 	}
 	return out
 }
 
-// trackedRemote returns the upstream of a local branch when it is a branch of
-// the main remote other than the base (git checkout -b x origin/main tracks
-// the base: that pairs nothing).
-func (s *unmergedScan) trackedRemote(r branchRef) string {
-	if s.remote == "" || !strings.HasPrefix(r.upstream, s.remotePrefix()) || s.isBase(r.upstream) {
-		return ""
-	}
-	return r.upstream
+// upstreamUsable reports whether the upstream of a local branch is a remote
+// branch other than the base: "git checkout -b x origin/main" tracks the
+// base, which says nothing about where x was pushed.
+func (s *unmergedScan) upstreamUsable(r branchRef) bool {
+	return strings.HasPrefix(r.upstream, "refs/remotes/") && r.upstreamRef != "refs/heads/"+s.baseName
 }
 
-// sameNameRemote returns the remote branch with the name of a local branch
-// without upstream, when it exists and is still free.
-func (s *unmergedScan) sameNameRemote(name string, r branchRef, paired map[string]bool) string {
+// sameNameRemote returns the branch of the main remote with the name of a
+// local branch, when it exists and is still free.
+func (s *unmergedScan) sameNameRemote(name string, paired map[string]bool) string {
 	same := s.remotePrefix() + name
-	if _, exists := s.refs[same]; !exists || r.upstream != "" || s.remote == "" || paired[same] || s.isBase(same) {
+	if _, exists := s.refs[same]; !exists || s.remote == "" || paired[same] || s.isBase(same) {
 		return ""
 	}
 	return same
 }
 
-// localCandidate pairs a local branch with its upstream on the main remote
-// or, without upstream, with the remote branch of the same name.
+// localCandidate pairs a local branch with its upstream or, when that is not
+// usable (none, the base, already taken), with the branch of the main remote
+// with the same name. An upstream on another remote is reported without
+// being read: only the main remote's branches are loaded.
 func (s *unmergedScan) localCandidate(ref, name string, paired map[string]bool) candidate {
 	r := s.refs[ref]
 	c := candidate{branch: UnmergedBranch{Name: name, Local: true, CheckedOut: r.head}, local: ref}
-	upstream := s.trackedRemote(r)
-	_, upstreamExists := s.refs[upstream]
+	usable := s.upstreamUsable(r) && !paired[r.upstream]
+	_, loaded := s.refs[r.upstream]
 	switch {
-	case upstream != "" && strings.TrimSpace(r.track) == "gone":
-		c.branch.UpstreamGone = true
-	case upstream != "" && upstreamExists && !paired[upstream]:
-		c.remote, c.trackPaired = upstream, true
+	case usable && strings.TrimSpace(r.track) == "gone":
+		c.branch.UpstreamGone, c.branch.RemoteName = true, r.upstreamRemote
+		return c
+	case usable && loaded:
+		c.remote, c.trackPaired = r.upstream, true
 		c.branch.Ahead, c.branch.Behind, _ = parseTrack(r.track)
+	case usable && r.upstreamRemote != s.remote:
+		c.branch.Remote, c.branch.RemoteName = shortRef(r.upstream), r.upstreamRemote
+		c.branch.Ahead, c.branch.Behind, _ = parseTrack(r.track)
+		return c
 	default:
-		c.remote = s.sameNameRemote(name, r, paired)
+		c.remote = s.sameNameRemote(name, paired)
 	}
 	if c.remote != "" {
 		paired[c.remote] = true
-		c.branch.Remote = strings.TrimPrefix(c.remote, "refs/remotes/")
+		c.branch.Remote, c.branch.RemoteName = shortRef(c.remote), s.remote
 	}
 	return c
 }
@@ -332,30 +354,44 @@ func (s *unmergedScan) localCandidate(ref, name string, paired map[string]bool) 
 // UnmergedBranch.UpstreamGone. It reads local refs only: run a fetch first to
 // see the current state of the remote.
 func (g *GitCommands) UnmergedBranches(ctx context.Context, dirpath string, opts UnmergedOptions) (UnmergedReport, error) {
-	if strings.HasPrefix(dirpath, "-") {
-		return UnmergedReport{}, fmt.Errorf("invalid dirpath: cannot start with '-'")
-	}
-	if opts.Into != "" && !validRefArg(opts.Into) {
-		return UnmergedReport{}, fmt.Errorf("invalid branch name %q", opts.Into)
-	}
-	remote, err := g.mainRemote(ctx, dirpath)
+	s, patterns, err := g.resolveScan(ctx, dirpath, opts.Into)
 	if err != nil {
 		return UnmergedReport{}, err
 	}
-	s, patterns, err := g.loadScan(ctx, dirpath, remote)
-	if err != nil {
-		return UnmergedReport{}, err
-	}
-	if err := s.resolveBase(opts.Into, g.remoteDefaultBranch(ctx, dirpath, remote)); err != nil {
-		return UnmergedReport{}, err
-	}
-	report := UnmergedReport{Base: shortRef(s.primaryBase()), Remote: remote}
+	report := UnmergedReport{Base: shortRef(s.primaryBase()), Remote: s.remote}
 	unmerged, err := g.unmergedRefs(ctx, dirpath, s, patterns)
 	if err != nil {
 		return UnmergedReport{}, err
 	}
 	report.Branches, err = g.countAll(ctx, dirpath, s, s.pair(opts.Exclude), unmerged)
 	return report, err
+}
+
+// resolveScan validates the arguments, reads the branches and resolves the
+// base branch; it returns the ref patterns read.
+func (g *GitCommands) resolveScan(ctx context.Context, dirpath, into string) (*unmergedScan, []string, error) {
+	if strings.HasPrefix(dirpath, "-") {
+		return nil, nil, fmt.Errorf("invalid dirpath: cannot start with '-'")
+	}
+	if into != "" && !validRefArg(into) {
+		return nil, nil, fmt.Errorf("invalid branch name %q", into)
+	}
+	remote, err := g.mainRemote(ctx, dirpath)
+	if err != nil {
+		return nil, nil, err
+	}
+	s, patterns, err := g.loadScan(ctx, dirpath, remote)
+	if err != nil {
+		return nil, nil, err
+	}
+	var remoteHead string
+	if into == "" {
+		remoteHead = g.remoteDefaultBranch(ctx, dirpath, remote)
+	}
+	if err := s.resolveBase(into, remoteHead); err != nil {
+		return nil, nil, err
+	}
+	return s, patterns, nil
 }
 
 // loadScan reads the local branches and those of remote.
@@ -403,21 +439,8 @@ func (g *GitCommands) countAll(ctx context.Context, dirpath string, s *unmergedS
 // ErrNoBaseBranch when into (or, empty, the default branch) does not exist
 // locally or on the main remote. It reads local refs only.
 func (g *GitCommands) BaseBranch(ctx context.Context, dirpath, into string) (string, error) {
-	if strings.HasPrefix(dirpath, "-") {
-		return "", fmt.Errorf("invalid dirpath: cannot start with '-'")
-	}
-	if into != "" && !validRefArg(into) {
-		return "", fmt.Errorf("invalid branch name %q", into)
-	}
-	remote, err := g.mainRemote(ctx, dirpath)
+	s, _, err := g.resolveScan(ctx, dirpath, into)
 	if err != nil {
-		return "", err
-	}
-	s, _, err := g.loadScan(ctx, dirpath, remote)
-	if err != nil {
-		return "", err
-	}
-	if err := s.resolveBase(into, g.remoteDefaultBranch(ctx, dirpath, remote)); err != nil {
 		return "", err
 	}
 	return shortRef(s.primaryBase()), nil

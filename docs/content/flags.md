@@ -196,11 +196,11 @@ Every envelope starts with `schema_version` (currently `2`): it changes only whe
 | `directory does not exist` | `missing` | `local_path` does not exist (`gip pull --all` clones it) |
 | `not a git repository` | `missing` | `local_path` exists but has no `.git` |
 | `branch not found locally` | `missing` | an extra `branches` entry that does not exist |
+| `base branch not found: <detail>` | `missing` | `unmerged`: the default branch (`default_branch`, `origin/HEAD`, `main`, `master`) or the `--into` one does not exist |
 | `pull_policy: never` | `protected` | `pull` / `fetch` on a project with `pull_policy: never` |
 | `uncommitted changes, use --force` | `protected` | `pull` on a dirty repo |
 | `not dirty`, `not ahead or behind`, `not behind`, `not ahead` | `filtered` | excluded by a git-state filter |
 | `no commits`, `no tags`, `no commits after latest tag`, `fewer than <n> commits after latest tag` | `filtered` | excluded by `releases --tagged` / `--pending` / `--min` |
-| `base branch not found: <branch>` | `filtered` | `unmerged`: the default branch (or the `--into` one) does not exist |
 | `in sync`, `no upstream configured`, `ahead of upstream (nothing to pull)` | `filtered` | extra `branches` entries |
 
 With `--strict` the `missing` entries become errors (`"status": "error"`, `"error": "directory does not exist (--strict)"`).

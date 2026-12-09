@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 // Exit statuses. Scripts and CI can tell "the repositories need attention"
@@ -27,6 +28,9 @@ const (
 	reasonBranchMissing = "branch not found locally"
 	reasonPullNever     = "pull_policy: never"
 	reasonUncommitted   = "uncommitted changes, use --force"
+	// reasonBaseMissing starts the reason of a project unmerged cannot
+	// compare: its default branch (or the --into one) does not exist.
+	reasonBaseMissing = "base branch not found"
 )
 
 // missingReason tells a local_path that does not exist (pull --all can clone
@@ -55,10 +59,11 @@ const (
 var skipKinds = []skipKind{skipMissing, skipProtected, skipFiltered}
 
 func skipKindOf(reason string) skipKind {
-	switch reason {
-	case reasonNotProjectDir, reasonDirMissing, reasonBranchMissing:
+	switch {
+	case reason == reasonNotProjectDir, reason == reasonDirMissing, reason == reasonBranchMissing,
+		strings.HasPrefix(reason, reasonBaseMissing):
 		return skipMissing
-	case reasonPullNever, reasonUncommitted:
+	case reason == reasonPullNever, reason == reasonUncommitted:
 		return skipProtected
 	default:
 		return skipFiltered

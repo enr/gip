@@ -193,15 +193,16 @@ func TestGitCommands_UnmergedBranches_NoRemote(t *testing.T) {
 }
 
 func TestParseBranchRefs(t *testing.T) {
-	out := "refs/heads/a\tsha1\trefs/remotes/origin/a\tahead 2, behind 1\t*\t2024-01-02T03:04:05+00:00\t2 years ago\t\n" +
-		"refs/remotes/origin/HEAD\tsha2\t\t\t \t2024-01-02T03:04:05+00:00\t2 years ago\trefs/remotes/origin/main\n" +
+	out := "refs/heads/a\tsha1\trefs/remotes/origin/a\tahead 2, behind 1\t*\t2024-01-02T03:04:05+00:00\t2 years ago\t\torigin\trefs/heads/a\n" +
+		"refs/remotes/origin/HEAD\tsha2\t\t\t \t2024-01-02T03:04:05+00:00\t2 years ago\trefs/remotes/origin/main\t\t\n" +
 		"short line\n"
 	refs := parseBranchRefs(out)
 	if len(refs) != 1 {
 		t.Fatalf("want 1 ref (symbolic refs and bad lines skipped), got %+v", refs)
 	}
 	r := refs[0]
-	if r.ref != "refs/heads/a" || r.sha != "sha1" || !r.head || r.track != "ahead 2, behind 1" || r.date.Year() != 2024 || r.relDate != "2 years ago" {
+	if r.ref != "refs/heads/a" || r.sha != "sha1" || !r.head || r.track != "ahead 2, behind 1" || r.date.Year() != 2024 || r.relDate != "2 years ago" ||
+		r.upstreamRemote != "origin" || r.upstreamRef != "refs/heads/a" {
 		t.Errorf("parsed %+v", r)
 	}
 }
@@ -239,4 +240,67 @@ func TestGitCommands_BaseBranch(t *testing.T) {
 	if _, err := g.BaseBranch(context.Background(), w, "-x"); err == nil || errors.Is(err, ErrNoBaseBranch) {
 		t.Errorf("option-like name: err = %v", err)
 	}
+}
+
+// upstreamsFixture adds to unmergedFixture "frombase" (created from
+// origin/main, so tracking the base, then pushed without -u) and "forked"
+// (tracking a branch of a second remote, one commit ahead of it).
+func upstreamsFixture(t *testing.T) string {
+	t.Helper()
+	w := unmergedFixture(t)
+	root := filepath.Dir(w)
+	gitIn(t, w, "checkout", "-q", "-b", "frombase", "origin/main")
+	commitFile(t, w, "fb1")
+	gitIn(t, w, "push", "-q", "origin", "frombase")
+	gitIn(t, root, "init", "-q", "--bare", "fork.git")
+	gitIn(t, w, "remote", "add", "upstream", filepath.Join(root, "fork.git"))
+	gitIn(t, w, "checkout", "-q", "-b", "forked", "main")
+	commitFile(t, w, "fk1")
+	gitIn(t, w, "push", "-q", "-u", "upstream", "forked")
+	commitFile(t, w, "fk2")
+	return w
+}
+
+// wantRow checks that name is reported once, with the given remote, remote
+// name and ahead count, and not as local only.
+func wantRow(t *testing.T, report UnmergedReport, name, remote, remoteName string, ahead int) {
+	t.Helper()
+	var rows []UnmergedBranch
+	for _, b := range report.Branches {
+		if b.Name == name {
+			rows = append(rows, b)
+		}
+	}
+	if len(rows) != 1 {
+		t.Fatalf("%s: want one row, got %+v", name, rows)
+	}
+	b := rows[0]
+	if b.Remote != remote || b.RemoteName != remoteName || b.Ahead != ahead || b.OnlyLocal() {
+		t.Errorf("%s = %+v; want remote %q (%s), ahead %d, not only local", name, b, remote, remoteName, ahead)
+	}
+}
+
+// TestGitCommands_UnmergedBranches_Upstreams covers local branches whose
+// upstream cannot pair them: the base branch, a branch of another remote.
+func TestGitCommands_UnmergedBranches_Upstreams(t *testing.T) {
+	w := upstreamsFixture(t)
+	g := realGit(t)
+	report, err := g.UnmergedBranches(context.Background(), w, UnmergedOptions{Into: "origin/main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report.Base != "origin/main" {
+		t.Errorf("--into origin/main: base = %q", report.Base)
+	}
+	wantRow(t, report, "frombase", "origin/frombase", "origin", 0)
+	wantRow(t, report, "forked", "upstream/forked", "upstream", 1)
+
+	// Two remotes, none named origin: no branch of a remote is read, but
+	// tracked branches are still known to be pushed.
+	gitIn(t, w, "remote", "rename", "origin", "github")
+	report, err = g.UnmergedBranches(context.Background(), w, UnmergedOptions{Into: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRow(t, report, "feature", "github/feature", "github", 1)
 }

@@ -102,11 +102,11 @@ func TestUnmerged_JSON(t *testing.T) {
 		got[b.Name] = b
 	}
 	want := map[string]unmergedJSON{
-		"feature":          {Name: "feature", Local: true, Remote: "origin/feature", CheckedOut: true, Commits: 3},
+		"feature":          {Name: "feature", Local: true, Remote: "origin/feature", RemoteName: "origin", CheckedOut: true, Commits: 3},
 		"wip":              {Name: "wip", Local: true, OnlyLocal: true, Commits: 1},
-		"spike":            {Name: "spike", Remote: "origin/spike", Commits: 2},
-		"gone":             {Name: "gone", Local: true, UpstreamGone: true, Commits: 1},
-		"dependabot/npm/x": {Name: "dependabot/npm/x", Remote: "origin/dependabot/npm/x", Commits: 1},
+		"spike":            {Name: "spike", Remote: "origin/spike", RemoteName: "origin", Commits: 2},
+		"gone":             {Name: "gone", Local: true, RemoteName: "origin", UpstreamGone: true, Commits: 1},
+		"dependabot/npm/x": {Name: "dependabot/npm/x", Remote: "origin/dependabot/npm/x", RemoteName: "origin", Commits: 1},
 	}
 	if len(got) != len(want) {
 		t.Errorf("branches = %+v, want %+v", got, want)
@@ -175,8 +175,15 @@ func TestUnmerged_Table(t *testing.T) {
 func TestUnmerged_NoBaseBranch(t *testing.T) {
 	w, cfg := setupUnmergedRepo(t)
 	r := expectExit(t, exitOK, "-f", cfg, "-m", "--json", "unmerged", "--into", "release")
-	if p := mustProject(t, decodeCommandJSON(t, r), "app"); p.Status != "skipped" || !strings.Contains(p.Reason, "release") {
+	if p := mustProject(t, decodeCommandJSON(t, r), "app"); p.Status != "skipped" || p.Skip != skipMissing || p.Reason != "base branch not found: release" {
 		t.Errorf("app = %+v", p)
+	}
+	if notes := expectExit(t, exitOK, "-f", cfg, "-m", "unmerged", "--into", "release").stdout; !strings.Contains(notes, "missing: app (base branch not found: release)") {
+		t.Errorf("the skip notes name the project without the --into branch:\n%s", notes)
+	}
+	expectExit(t, exitFailure, "-f", cfg, "-m", "--strict", "unmerged", "--into", "release")
+	if into := mustProject(t, decodeCommandJSON(t, expectExit(t, exitOK, "-f", cfg, "-m", "--json", "unmerged", "--into", "origin/main")), "app").Into; into != "origin/main" {
+		t.Errorf("--into origin/main: into = %q", into)
 	}
 	if strings.Contains(r.stderr, "base branch not found") {
 		t.Errorf("an explicit --into missing in a project is not a warning:\n%s", r.stderr)

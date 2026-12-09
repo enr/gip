@@ -370,8 +370,8 @@ infra    tf-upgrade               4        local, origin gone  2 months ago  ori
 | `local, origin gone` | the remote branch was deleted, usually after a squash merge on GitHub/GitLab | check that the work is in the default branch, then `git branch -D` |
 | `origin` | on the remote only | merge it or delete it on the remote |
 
-- A local branch and the remote branch it tracks (or, without upstream, the remote branch with the same name) are one row. `(current)` marks the checked-out branch.
-- **Default branch** (the `INTO` column): `--into <branch>`, else the project's [`default_branch`](/gip/configuration/#fields), else the branch `origin/HEAD` points to (set by `git clone`; `git remote set-head origin --auto` sets it for other repositories), else `main`, else `master`. When it does not exist the project is skipped with a warning suggesting `default_branch` or `--into`; with `--into`, which applies to every project, the ones that lack that branch are skipped silently (see `--show-skipped`). The remote-tracking branch (`origin/main`) is used when it exists, else the local one.
+- A local branch and the remote branch it tracks (or the remote branch with the same name, when it has no upstream or tracks the default branch, as after `git checkout -b x origin/main`) are one row. A local branch tracking a branch of another remote (a fork's `upstream`) shows that remote in `WHERE`, e.g. `local, upstream ↑1`: its commits are pushed there, so it is not `local only`. `(current)` marks the checked-out branch.
+- **Default branch** (the `INTO` column): `--into <branch>`, else the project's [`default_branch`](/gip/configuration/#fields), else the branch `origin/HEAD` points to (set by `git clone`; `git remote set-head origin --auto` sets it for other repositories), else `main`, else `master`. `--into` also accepts the form printed in `INTO` (`origin/main`). When the branch does not exist the project is skipped as `missing`: named after the summary, an error with `--strict`; without `--into` a warning also suggests setting `default_branch`. `--into` applies to every project, so the ones that lack that branch are listed as skipped too. The remote-tracking branch (`origin/main`) is used when it exists, else the local one.
 - **Merged** means: the last commit of the branch is in the default branch, locally or on the remote; or each of its commits has an equivalent change there (rebase merges, cherry-picks: `git rev-list --cherry-pick`). A branch merged locally but not pushed yet therefore counts as merged (`statusfull` shows the default branch ahead).
 - **Squash merges cannot be recognised** from the history: the branch keeps commits that are not in the default branch. Hosting services usually delete the branch after the merge, so after a fetch with prune its local copy shows as `local, origin gone`.
 - Only the branches of `origin` (or of the only remote, when it has another name) are read, from local refs: run `gip fetch` first, or pass `--fetch` (`git fetch --all --prune`, skipped for projects with `pull_policy: never`; a failure is reported as an error for that project).
@@ -410,6 +410,7 @@ With `--json`, each project read gains `into` and `unmerged_branches` (`[]` when
       "name": "feature/login",
       "local": true,
       "remote": "origin/feature/login",
+      "remote_name": "origin",
       "checked_out": true,
       "ahead": 1,
       "commits": 3,
@@ -420,7 +421,7 @@ With `--json`, each project read gains `into` and `unmerged_branches` (`[]` when
 }
 ```
 
-`upstream_gone` is `true` for `local, origin gone`; `ahead`/`behind` compare the local branch with `remote`. `--only-local`, `--older-than` and the other branch filters apply to the JSON list too.
+`remote_name` is the remote of `remote` (or of the deleted upstream); `upstream_gone` is `true` for `local, origin gone`; `ahead`/`behind` compare the local branch with `remote`. `--only-local`, `--older-than` and the other branch filters apply to the JSON list too.
 
 ## exec
 

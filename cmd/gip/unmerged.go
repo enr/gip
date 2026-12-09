@@ -46,14 +46,15 @@ where the branch lives:
    origin              on the remote only
 
 The default branch is --into, else the project's default_branch, else
-origin/HEAD (set by git clone), else main, else master. A branch is merged when its last commit
+origin/HEAD (set by git clone), else main, else master. A project without
+it is skipped as missing (an error with --strict). A branch is merged when its last commit
 is in the default branch, locally or on the remote, or when every commit
 has an equivalent change there (rebase, cherry-pick). Squash merges cannot
 be recognised: their branch shows up, usually as "origin gone".
 
 Only the branches of origin (or of the only remote) are read, from the
 local refs: use --fetch (or run "gip fetch" first) to see the remote as it
-is now. Branches listed in the project's "branches" are long-lived and not
+is now; a local branch tracking another remote shows that remote. Branches listed in the project's "branches" are long-lived and not
 reported.
 
    gip unmerged
@@ -160,7 +161,6 @@ type unmergedEntry struct {
 	project string
 	path    string
 	base    string
-	remote  string
 	branch  core.UnmergedBranch
 }
 
@@ -278,12 +278,14 @@ func readUnmerged(ctx context.Context, git *core.GitCommands, t *tracker, projec
 	}
 	report, err := git.UnmergedBranches(ctx, line, core.UnmergedOptions{Into: into, Exclude: opts.excluded})
 	if errors.Is(err, core.ErrNoBaseBranch) {
-		// --into may name a branch only some projects have: skip quietly. A
-		// missing default_branch or default branch is a configuration problem.
+		// --into may name a branch only some projects have: the skip notes
+		// list them. A missing default_branch or default branch is a
+		// configuration problem: warn where it happens.
 		if opts.into == "" {
 			t.withOutput(func() { ui.Warnf("%s: %v (%s)", project.Name, err, baseHint(project)) })
 		}
-		t.record(opResult{project: project.Name, localPath: line, status: opSkipped, reason: err.Error()})
+		reason := reasonBaseMissing + strings.TrimPrefix(err.Error(), core.ErrNoBaseBranch.Error())
+		t.record(opResult{project: project.Name, localPath: line, status: opSkipped, reason: reason})
 		return nil
 	}
 	if err != nil {
@@ -295,7 +297,7 @@ func readUnmerged(ctx context.Context, git *core.GitCommands, t *tracker, projec
 	for _, b := range report.Branches {
 		if opts.keep(b) {
 			found = append(found, b)
-			rows = append(rows, unmergedEntry{project: project.Name, path: line, base: report.Base, remote: report.Remote, branch: b})
+			rows = append(rows, unmergedEntry{project: project.Name, path: line, base: report.Base, branch: b})
 		}
 	}
 	t.record(opResult{project: project.Name, localPath: line, status: opOK, into: report.Base, unmerged: found})
@@ -312,7 +314,8 @@ func baseHint(project gipProject) string {
 
 // unmergedWhere is the WHERE cell: where the branch lives and, for a pair,
 // how the local branch compares to the remote one.
-func unmergedWhere(b core.UnmergedBranch, remote string, t *tracker) string {
+func unmergedWhere(b core.UnmergedBranch, t *tracker) string {
+	remote := b.RemoteName
 	switch {
 	case b.UpstreamGone:
 		return t.applyStyle(styleMag, "local, "+remote+" gone")
@@ -355,12 +358,8 @@ func printUnmergedTable(entries []unmergedEntry, t *tracker) {
 		if e.branch.CheckedOut {
 			branch += " (current)"
 		}
-		remote := e.remote
-		if e.branch.Remote != "" {
-			remote, _, _ = strings.Cut(e.branch.Remote, "/")
-		}
 		table = append(table, []string{e.project, branch, strconv.Itoa(e.branch.Commits),
-			unmergedWhere(e.branch, remote, t), e.branch.LastCommitRelative, e.base})
+			unmergedWhere(e.branch, t), e.branch.LastCommitRelative, e.base})
 	}
 	renderTable(table, 2)
 	branches := "1 unmerged branch"
