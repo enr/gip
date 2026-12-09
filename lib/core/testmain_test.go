@@ -20,6 +20,10 @@ func TestMain(m *testing.M) {
 		"GIT_TERMINAL_PROMPT": "0",
 		"HOME":                home,
 		"USERPROFILE":         home,
+		"GIT_AUTHOR_NAME":     "gip test",
+		"GIT_AUTHOR_EMAIL":    "gip@example.com",
+		"GIT_COMMITTER_NAME":  "gip test",
+		"GIT_COMMITTER_EMAIL": "gip@example.com",
 	} {
 		_ = os.Setenv(k, v)
 	}

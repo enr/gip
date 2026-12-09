@@ -379,14 +379,14 @@ func TestTrimProject(t *testing.T) {
 	var warnings []string
 	warn := func(format string, args ...interface{}) { warnings = append(warnings, fmt.Sprintf(format, args...)) }
 	p := gipProject{Name: " web", LocalPath: "/tmp/web\t", Repository: "https://example.com/web.git ",
-		PullPolicy: "never ", Tags: []string{" work", "js"}, Branches: []string{"rel "}}
+		PullPolicy: "never ", Tags: []string{" work", "js"}, Branches: []string{"rel "}, DefaultBranch: " develop"}
 	trimProject(&p, warn)
 	want := gipProject{Name: "web", LocalPath: "/tmp/web", Repository: "https://example.com/web.git",
-		PullPolicy: "never", Tags: []string{"work", "js"}, Branches: []string{"rel"}}
+		PullPolicy: "never", Tags: []string{"work", "js"}, Branches: []string{"rel"}, DefaultBranch: "develop"}
 	if !reflect.DeepEqual(p, want) {
 		t.Fatalf("got %+v, want %+v", p, want)
 	}
-	if len(warnings) != 6 || !strings.Contains(warnings[1], `project "web": leading or trailing spaces removed from repository "https://example.com/web.git "`) {
+	if len(warnings) != 7 || !strings.Contains(warnings[1], `project "web": leading or trailing spaces removed from repository "https://example.com/web.git "`) {
 		t.Fatalf("expected one warning per trimmed value, got %q", warnings)
 	}
 
@@ -413,5 +413,21 @@ func TestProjectsListTrimsValues(t *testing.T) {
 	}
 	if len(warnings) != 2 {
 		t.Fatalf("expected two warnings, got %q", warnings)
+	}
+}
+
+func TestValidateProject_DefaultBranch(t *testing.T) {
+	withTestGlobals(t)
+	for value, invalid := range map[string]bool{"": false, "develop": false, "release/1.x": false, "-x": true, "my branch": true} {
+		var warnings []string
+		warn := func(format string, args ...interface{}) { warnings = append(warnings, fmt.Sprintf(format, args...)) }
+		p := gipProject{Name: "web", LocalPath: "/tmp/web", Repository: "https://example.com/web.git", DefaultBranch: value}
+		validateProject(0, p, warn)
+		if got := len(warnings) == 1 && strings.Contains(warnings[0], "invalid default_branch"); got != invalid {
+			t.Errorf("default_branch %q: warnings %q", value, warnings)
+		}
+		if want := map[bool]string{false: value, true: ""}[invalid]; p.defaultBranch() != want {
+			t.Errorf("default_branch %q: defaultBranch() = %q, want %q", value, p.defaultBranch(), want)
+		}
 	}
 }

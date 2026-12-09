@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -34,7 +35,7 @@ var commandCheck = cli.Command{
 	Description: `Verifies every enabled project without changing anything:
 local_path exists and is a git repository, one of its remotes points to
 "repository", no two projects share a directory, the checked-out branch and
-the extra "branches" exist and track an upstream.
+the extra "branches" exist and track an upstream, default_branch exists.
 Disabled projects are only looked at for local work (uncommitted changes,
 stash, commits not pushed) and listed when they have some.
 With --remote the repositories are also contacted ("git ls-remote").
@@ -255,7 +256,24 @@ func checkProject(c *cli.Context, git *core.GitCommands, t *tracker, project gip
 	}
 	checkRemotes(ctx, git, project, &e)
 	checkBranches(ctx, git, project, &e)
+	checkDefaultBranch(ctx, git, project, &e)
 	return e
+}
+
+// checkDefaultBranch verifies that default_branch, when set, exists locally
+// or on the main remote: unmerged would skip the project otherwise.
+func checkDefaultBranch(ctx context.Context, git *core.GitCommands, project gipProject, e *checkEntry) {
+	name := project.defaultBranch()
+	if name == "" {
+		return
+	}
+	_, err := git.BaseBranch(ctx, e.path, name)
+	switch {
+	case errors.Is(err, core.ErrNoBaseBranch):
+		e.missingf("default_branch %s not found locally or on the remote", name)
+	case err != nil:
+		e.errorf("reading default_branch: %v", err)
+	}
 }
 
 // checkDisabledProject looks for local work in a disabled project, the only

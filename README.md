@@ -45,6 +45,7 @@ Available commands:
 - fetch: `git fetch --all --prune`
 - branch: current branch of each project
 - releases: latest tag and commits made after it, to spot projects to release
+- unmerged: branches, local and remote, not merged into the default branch (never pushed, upstream gone, idle for weeks)
 - exec: arbitrary command in each project directory
 - check: verify the configuration (wrong paths, mismatched remotes, missing branches, unreachable repositories)
 - init: generate a configuration file from existing clones

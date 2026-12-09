@@ -55,6 +55,7 @@ The config file is a list of project entries in YAML or JSON. Each entry describ
 | `local_path` | yes | Local directory path. `~` (the `HOME` directory, `USERPROFILE` on Windows, as in the shell) and environment variables are expanded; an unset or empty variable is an error. A relative path is resolved against the directory of the configuration file, not the current directory. |
 | `pull_policy` | no | `never` — always skip this project for `pull` and `fetch`. `always` — clone via `git clone` if `local_path` does not exist. Omit for default behaviour: operate only on already-present directories. Values are case-insensitive. |
 | `branches` | no | Extra local branches reported by `status` and fast-forwarded by `pull` (see [Extra branches](#extra-branches)). |
+| `default_branch` | no | The branch [`unmerged`](/gip/commands/#unmerged) compares the other branches with, e.g. `develop` for git-flow repositories. Default: the branch `origin/HEAD` points to, else `main`, else `master`. `--into` overrides it. `gip check` reports it when it exists neither locally nor on the remote. |
 | `tags` | no | List of free-form labels. Used by `--tag` filtering (see [Tag filtering](#tag-filtering)). |
 | `disabled` | no | `true` excludes the project from every command; `gip list --all` still shows it, marked `(disabled)`, and `gip check` warns when it holds local work (uncommitted changes, stash, commits not pushed). Use it for repositories kept only for reference. Default `false`. |
 
@@ -154,9 +155,10 @@ When the config file is loaded, gip validates every entry and prints a warning f
 - missing or empty `local_path`
 - unknown `pull_policy` (accepted values: `never`, `always`)
 - invalid entry in `branches` (empty or starting with `-`; it is ignored)
+- invalid `default_branch` (starting with `-` or containing spaces; it is ignored)
 - missing `repository` URL
 - repository URL from which the provider cannot be detected
-- leading or trailing spaces in a value (`name`, `repository`, `local_path`, `pull_policy`, `tags`, `branches`): they are removed and the trimmed value is used. Only quoted YAML values can keep them; as a consequence a `local_path` really ending with a space is not supported
+- leading or trailing spaces in a value (`name`, `repository`, `local_path`, `pull_policy`, `tags`, `branches`, `default_branch`): they are removed and the trimmed value is used. Only quoted YAML values can keep them; as a consequence a `local_path` really ending with a space is not supported
 
 These checks only read the file: [`gip check`](/gip/commands/#check) also compares the configuration with the disk and the remotes.
 

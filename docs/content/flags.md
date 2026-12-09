@@ -24,7 +24,7 @@ These flags are available on every command and can be written before or after th
 
 ### Parallel command flags
 
-The following flags are available on all parallel commands (`status`, `statusfull`, `pull`, `fetch`, `branch`, `releases`, `exec`):
+The following flags are available on all parallel commands (`status`, `statusfull`, `pull`, `fetch`, `branch`, `releases`, `unmerged`, `exec`):
 
 | Flag | Description |
 |------|-------------|
@@ -50,6 +50,8 @@ Available on `releases`, in addition to the parallel command flags.
 | `--tagged` | Only include projects with at least one tag (hides `(none)` and `(no commits)`) |
 | `--min <n>` | Only include projects with at least `n` commits after the latest tag; never-tagged projects count all their commits unless `--tagged` is given (default 0: no minimum) |
 | `--match <glob>` | Only consider tags matching the glob (`git describe --match`), e.g. `'v*'` |
+
+`unmerged` has its own flags (`--into`, `--local`, `--remote`, `--only-local`, `--older-than`, `--exclude`, `--fetch`): see [unmerged](/gip/commands/#unmerged).
 
 ### Extended view (`--extended`)
 
@@ -113,7 +115,7 @@ gip branch --behind --extended
 
 ### Text (default)
 
-Each project prints its git output inline as it completes. A progress bar is shown on stderr while processing (TTY only, suppressed in `--quiet` and `--json` modes). `branch` and `releases` print their table after all projects are processed. At the end a summary line is printed (not by `list`):
+Each project prints its git output inline as it completes. A progress bar is shown on stderr while processing (TTY only, suppressed in `--quiet` and `--json` modes). `branch`, `releases` and `unmerged` print their table after all projects are processed. At the end a summary line is printed (not by `list`):
 
 ```text
 ─────────────────────────────────────────
@@ -134,11 +136,11 @@ OK: 4   Errors: 0   Skipped: 3 (missing 2, protected 1)   Duration: 1.2s
 
 ### Quiet (`--quiet`)
 
-Per-project output and the progress bar are suppressed, as is the `gip: using configuration` line (printed only for a `.gip` found in the current directory). Tables (`list`, `branch`, `releases`), the final summary line and warnings and errors (on stderr) are still printed.
+Per-project output and the progress bar are suppressed, as is the `gip: using configuration` line (printed only for a `.gip` found in the current directory). Tables (`list`, `branch`, `releases`, `unmerged`), the final summary line and warnings and errors (on stderr) are still printed.
 
 ### JSON (`--json`)
 
-A single JSON envelope is written to stdout after all projects have been processed; warnings and the `gip: using configuration` line go to stderr, so stdout can be piped to `jq`. The shape below is shared by `status`, `statusfull`, `pull`, `fetch`, `branch`, `releases` and `exec`; `list` uses its own shape without `summary` (see [list](/gip/commands/#list)) and so does `check` (see [check](/gip/commands/#check)). Extra branches appear as separate entries named `name@branch`.
+A single JSON envelope is written to stdout after all projects have been processed; warnings and the `gip: using configuration` line go to stderr, so stdout can be piped to `jq`. The shape below is shared by `status`, `statusfull`, `pull`, `fetch`, `branch`, `releases`, `unmerged` and `exec`; `list` uses its own shape without `summary` (see [list](/gip/commands/#list)) and so does `check` (see [check](/gip/commands/#check)). Extra branches appear as separate entries named `name@branch`.
 
 Every envelope starts with `schema_version` (currently `2`): it changes only when a field is removed or changes meaning, while new fields can be added without changing it. Projects are sorted by name, so two runs on the same repositories give the same order. `command` is the command that ran (`statusfull`, not `status`, for `gip statusfull`).
 
@@ -198,6 +200,7 @@ Every envelope starts with `schema_version` (currently `2`): it changes only whe
 | `uncommitted changes, use --force` | `protected` | `pull` on a dirty repo |
 | `not dirty`, `not ahead or behind`, `not behind`, `not ahead` | `filtered` | excluded by a git-state filter |
 | `no commits`, `no tags`, `no commits after latest tag`, `fewer than <n> commits after latest tag` | `filtered` | excluded by `releases --tagged` / `--pending` / `--min` |
+| `base branch not found: <branch>` | `filtered` | `unmerged`: the default branch (or the `--into` one) does not exist |
 | `in sync`, `no upstream configured`, `ahead of upstream (nothing to pull)` | `filtered` | extra `branches` entries |
 
 With `--strict` the `missing` entries become errors (`"status": "error"`, `"error": "directory does not exist (--strict)"`).

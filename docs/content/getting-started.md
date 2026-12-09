@@ -126,6 +126,23 @@ dotfiles  (none)  42       —            main    ~/dotfiles
 
 See [releases](/gip/commands/#releases) for how the latest tag is chosen.
 
+## Find forgotten branches
+
+List the branches not merged into the default branch, starting from the ones whose commits exist only on this machine:
+
+```bash
+gip unmerged --fetch --only-local
+gip unmerged --older-than 30 --exclude 'dependabot/*'
+```
+
+```text
+NAME     BRANCH      COMMITS  WHERE               LAST COMMIT   INTO
+backend  fix-typo    1        local only          3 weeks ago   origin/main
+infra    tf-upgrade  4        local, origin gone  2 months ago  origin/main
+```
+
+See [unmerged](/gip/commands/#unmerged) for what counts as merged.
+
 ## Filter by tag
 
 Run any command against a tagged subset:

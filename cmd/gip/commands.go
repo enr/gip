@@ -118,7 +118,7 @@ func resolveJobs(c *cli.Context) (int, error) {
 
 func init() {
 	for _, c := range []*cli.Command{&commandStatus, &commandStatusFull, &commandList, &commandPull,
-		&commandFetch, &commandBranch, &commandReleases, &commandCheck} {
+		&commandFetch, &commandBranch, &commandReleases, &commandUnmerged, &commandCheck} {
 		c.Before = rejectArgs
 	}
 }
@@ -131,6 +131,7 @@ var commands = []*cli.Command{
 	&commandFetch,
 	&commandBranch,
 	&commandReleases,
+	&commandUnmerged,
 	&commandExec,
 	&commandCheck,
 	&commandInit,

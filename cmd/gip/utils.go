@@ -31,10 +31,22 @@ type gipProject struct {
 	// status (report) and pull (fast-forward only). Empty: only the checked-out
 	// branch is considered, as before.
 	Branches []string `json:"branches,omitempty" yaml:"branches,omitempty"`
-	Disabled bool     `json:"disabled,omitempty" yaml:"disabled,omitempty"`
+	// DefaultBranch is the branch unmerged compares the others with (--into
+	// overrides it). Empty: origin/HEAD, else main, else master.
+	DefaultBranch string `json:"default_branch,omitempty" yaml:"default_branch,omitempty"`
+	Disabled      bool   `json:"disabled,omitempty" yaml:"disabled,omitempty"`
 	// baseDir is the directory of the configuration file the project was read
 	// from: relative local_path values are resolved against it.
 	baseDir string
+}
+
+// defaultBranch returns the configured default_branch, "" when unset or
+// invalid (validateProject warns about it).
+func (p *gipProject) defaultBranch() string {
+	if strings.HasPrefix(p.DefaultBranch, "-") || strings.ContainsAny(p.DefaultBranch, " \t") {
+		return ""
+	}
+	return p.DefaultBranch
 }
 
 // resolvedPath returns the project directory: "~" and environment variables
@@ -221,6 +233,7 @@ func trimProject(p *gipProject, warn func(format string, args ...interface{})) {
 	for i := range p.Branches {
 		trim("branches", &p.Branches[i])
 	}
+	trim("default_branch", &p.DefaultBranch)
 }
 
 // validateProject reports, through warn, the non-fatal problems of the i-th
@@ -239,6 +252,9 @@ func validateProject(i int, p gipProject, warn func(format string, args ...inter
 		if v := strings.TrimSpace(b); v == "" || strings.HasPrefix(v, "-") {
 			warn("project %q has invalid branch %q in branches (ignored)", p.Name, b)
 		}
+	}
+	if strings.HasPrefix(p.DefaultBranch, "-") || strings.ContainsAny(p.DefaultBranch, " \t") {
+		warn("project %q has invalid default_branch %q (ignored)", p.Name, p.DefaultBranch)
 	}
 	if p.Repository == "" {
 		warn("no repository URL for project %s", p.Name)

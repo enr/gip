@@ -54,6 +54,10 @@ type opResult struct {
 	files   []statusFile     // status/statusfull: changed files; nil when git status did not run
 	execRes *core.ExecResult // exec: output and exit code of the command
 	pull    *pullInfo        // pull: HEAD before and after (JSON mode only)
+	// unmerged: base branch and the branches not merged into it; unmerged is
+	// nil when the branches were not read
+	into     string
+	unmerged []core.UnmergedBranch
 }
 
 func (r opResult) statusString() string {
@@ -99,6 +103,24 @@ type projectJSON struct {
 	Files *[]fileJSON `json:"files,omitempty"`
 	Exec  *execJSON   `json:"exec,omitempty"`
 	Pull  *pullJSON   `json:"pull,omitempty"`
+	// unmerged: a pointer so that a project without them gives []
+	Into     string          `json:"into,omitempty"`
+	Unmerged *[]unmergedJSON `json:"unmerged_branches,omitempty"`
+}
+
+// unmergedJSON is a branch reported by the unmerged command.
+type unmergedJSON struct {
+	Name           string `json:"name"`
+	Local          bool   `json:"local"`
+	Remote         string `json:"remote,omitempty"`
+	CheckedOut     bool   `json:"checked_out,omitempty"`
+	UpstreamGone   bool   `json:"upstream_gone,omitempty"`
+	OnlyLocal      bool   `json:"only_local,omitempty"`
+	Ahead          int    `json:"ahead,omitempty"`
+	Behind         int    `json:"behind,omitempty"`
+	Commits        int    `json:"commits"`
+	LastCommitDate string `json:"last_commit_date"`
+	LastCommit     string `json:"last_commit"`
 }
 
 // stateJSON is the upstream delta and working-tree state of a repository.
@@ -496,6 +518,18 @@ func (r opResult) toJSON() projectJSON {
 	}
 	if r.execRes != nil {
 		p.Exec = &execJSON{ExitCode: r.execRes.ExitCode, Stdout: r.execRes.Stdout, Stderr: r.execRes.Stderr}
+	}
+	if r.unmerged != nil {
+		p.Into = r.into
+		branches := make([]unmergedJSON, 0, len(r.unmerged))
+		for _, b := range r.unmerged {
+			branches = append(branches, unmergedJSON{
+				Name: b.Name, Local: b.Local, Remote: b.Remote, CheckedOut: b.CheckedOut,
+				UpstreamGone: b.UpstreamGone, OnlyLocal: b.OnlyLocal(), Ahead: b.Ahead, Behind: b.Behind,
+				Commits: b.Commits, LastCommitDate: b.LastCommit.Format(time.RFC3339), LastCommit: b.LastCommitRelative,
+			})
+		}
+		p.Unmerged = &branches
 	}
 	if r.pull != nil {
 		p.Pull = &pullJSON{Cloned: r.pull.cloned, Updated: r.pull.from != r.pull.to, From: r.pull.from, To: r.pull.to, Commits: r.pull.commits}

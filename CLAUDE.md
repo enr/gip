@@ -46,6 +46,7 @@ The binary lives in `cmd/gip/` (package `main`). The library lives in `lib/core/
 | `output.go` | Output hygiene: `colorEnabled` (TTY, `NO_COLOR`, `FORCE_COLOR`), `ansiStripWriter` for the clui writers, `hoistGlobalFlags` (global flags accepted after the command), `moveFlagsBeforeArgs` (flags after the positional argument of `init`), `commandNotFound` (exit 2 + suggestion), `errorSummaryLine`/`errorHint` (one line per failed project; hints in the `errorHints` table, most specific first) |
 | `exitcodes.go` | Exit statuses (`exitOK` 0, `exitFailure` 1, `exitUsage` 2 via `usageErrorf` for configuration/flag errors), skip reason constants (`missingReason(dir)` picks "directory does not exist" / "not a git repository") and `skipKindOf` (missing/protected/filtered; skipped = not looked at or not touched, a clean repo is OK), `strictResult` (`--strict`: missing → error, applied in `tracker.record`) |
 | `commands.go` (init) | `doInit` → `initScanDir`, `confirmOverwrite` (no prompt without a TTY: exit 2), `initEntries`, `portablePaths`/`portableLocalPath` (relative to the output file, else `~/`, else absolute), `writeInitConfig` (`-o -` = stdout) |
+| `unmerged.go` | `unmerged` command: table/JSON of the branches not merged into the default branch (`unmergedOptions`: `--into`, `--local`/`--remote`/`--only-local`, `--older-than`, `--exclude` globs via `globRegexp`, configured `branches` excluded; base: `--into`, else `default_branch`), backed by `GitCommands.UnmergedBranches` (`lib/core/unmerged.go`: base resolution, local/remote pairing, `rev-list --cherry-pick` counts) and `FetchPrune` for `--fetch` |
 | `results.go` | Command data for `--json`: `parsePorcelain` (status files), `pullInfo`/`readPullInfo` (HEAD before/after a pull) |
 | `filters.go` | `gitStateFilter` (`--dirty/--behind/--ahead/--unsynced`, the only place the match rule lives) and `repoState` (`readRepoState` wraps `GitCommands.StatusInfo`) |
 
@@ -100,11 +101,12 @@ type gipProject struct {
     PullPolicy string   // "", "never", "always"
     Tags       []string // optional; used by --tag filter (OR logic, comma-separated)
     Branches   []string // optional; extra branches reported by status and fast-forwarded by pull (cmd/gip/branches.go)
+    DefaultBranch string // optional; base branch of unmerged (--into overrides it), verified by check (defaultBranch() drops invalid values)
     Disabled   bool     // optional; excluded by filterDisabled from every command (list --all shows it)
 }
 ```
 
-`projectsList` returns `([]gipProject, []string, error)` — the second return is collected warnings (empty name, empty local_path, bad pull_policy, invalid branches, missing repository, spaces trimmed by `trimProject`); duplicate names are an error. String fields are trimmed at load, before validation.
+`projectsList` returns `([]gipProject, []string, error)` — the second return is collected warnings (empty name, empty local_path, bad pull_policy, invalid branches, invalid default_branch, missing repository, spaces trimmed by `trimProject`); duplicate names are an error. String fields are trimmed at load, before validation.
 
 ### Tracker / JSON output
 

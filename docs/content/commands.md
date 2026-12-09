@@ -13,6 +13,7 @@ weight: 3
 | [`fetch`](#fetch) | | `git fetch --all --prune` |
 | [`branch`](#branch) | `br` | Current branch of each project |
 | [`releases`](#releases) | `r`, `rel` | Latest tag and commits made after it |
+| [`unmerged`](#unmerged) | `um` | Branches, local and remote, not merged into the default branch |
 | [`exec`](#exec) | | Arbitrary command in each project directory |
 | [`check`](#check) | | Verify the configuration against the disk and the remotes |
 | [`init`](#init) | | Generate a configuration file from existing clones |
@@ -333,6 +334,94 @@ With `--json`, each project entry gains tag fields (`commits_since_tag` is alway
 }
 ```
 
+## unmerged
+
+Show the branches, local and on the remote, whose commits are not in the default branch: work that risks being forgotten. One row per branch; projects without unmerged branches print nothing.
+
+```bash
+gip unmerged
+gip um --local                          # only branches that exist locally
+gip unmerged --only-local               # only branches whose commits are nowhere else
+gip unmerged --older-than 30            # only branches idle for more than 30 days
+gip unmerged --exclude 'dependabot/*,renovate/*'
+gip unmerged --into develop --tag gitflow  # or default_branch: develop in the configuration
+gip unmerged --fetch                    # git fetch --all --prune first
+gip --json unmerged --only-local
+```
+
+Example output:
+
+```text
+NAME     BRANCH                   COMMITS  WHERE               LAST COMMIT   INTO
+backend  feature/login (current)  3        local, origin ↑1    2 hours ago   origin/main
+backend  old-spike                12       origin              8 months ago  origin/main
+backend  fix-typo                 1        local only          3 weeks ago   origin/main
+infra    tf-upgrade               4        local, origin gone  2 months ago  origin/main
+
+4 unmerged branches in 2 projects
+```
+
+`COMMITS` counts the commits not in the default branch. `WHERE` says where the branch lives, which is what decides the risk:
+
+| WHERE | Meaning | What to do |
+|-------|---------|------------|
+| `local, origin` | pushed; `↑n`/`↓n` when the local branch is ahead/behind the remote one | merge it, or delete it when abandoned |
+| `local only` | never pushed: the commits exist only on this machine | push it, or delete it |
+| `local, origin gone` | the remote branch was deleted, usually after a squash merge on GitHub/GitLab | check that the work is in the default branch, then `git branch -D` |
+| `origin` | on the remote only | merge it or delete it on the remote |
+
+- A local branch and the remote branch it tracks (or, without upstream, the remote branch with the same name) are one row. `(current)` marks the checked-out branch.
+- **Default branch** (the `INTO` column): `--into <branch>`, else the project's [`default_branch`](/gip/configuration/#fields), else the branch `origin/HEAD` points to (set by `git clone`; `git remote set-head origin --auto` sets it for other repositories), else `main`, else `master`. When it does not exist the project is skipped with a warning suggesting `default_branch` or `--into`; with `--into`, which applies to every project, the ones that lack that branch are skipped silently (see `--show-skipped`). The remote-tracking branch (`origin/main`) is used when it exists, else the local one.
+- **Merged** means: the last commit of the branch is in the default branch, locally or on the remote; or each of its commits has an equivalent change there (rebase merges, cherry-picks: `git rev-list --cherry-pick`). A branch merged locally but not pushed yet therefore counts as merged (`statusfull` shows the default branch ahead).
+- **Squash merges cannot be recognised** from the history: the branch keeps commits that are not in the default branch. Hosting services usually delete the branch after the merge, so after a fetch with prune its local copy shows as `local, origin gone`.
+- Only the branches of `origin` (or of the only remote, when it has another name) are read, from local refs: run `gip fetch` first, or pass `--fetch` (`git fetch --all --prune`, skipped for projects with `pull_policy: never`; a failure is reported as an error for that project).
+- The branches listed in the project's `branches` (see [Extra branches](/gip/configuration/#extra-branches)) are long-lived and never reported; `--exclude` leaves out others by name (`*` matches any sequence, `/` included).
+- The exit status does not depend on the branches found: 0 unless a project fails.
+
+| Flag | Description |
+|------|-------------|
+| `--into <branch>` | The branch the others must be merged into, for every project (default: see above) |
+| `--local` | Only branches that exist locally |
+| `--remote` | Only branches that exist on the remote |
+| `--only-local` | Only branches that exist locally and nowhere else (`local only`, `local, origin gone`) |
+| `--older-than <days>` | Only branches whose last commit is older than `days` days |
+| `-x, --exclude <glob>` | Leave out branches matching the glob (comma-separated and/or repeated) |
+| `--fetch` | Run `git fetch --all --prune` before reading the branches |
+| `--tag`, `--dirty`, `--behind`, `--ahead`, `--unsynced`, `-j`, `-t` | As for the [parallel commands](/gip/flags/#parallel-command-flags) |
+
+With `--json`, each project read gains `into` and `unmerged_branches` (`[]` when there are none):
+
+```json
+{
+  "name": "backend",
+  "local_path": "/home/user/projects/backend",
+  "status": "ok",
+  "into": "origin/main",
+  "unmerged_branches": [
+    {
+      "name": "fix-typo",
+      "local": true,
+      "only_local": true,
+      "commits": 1,
+      "last_commit_date": "2026-11-18T10:02:11+01:00",
+      "last_commit": "3 weeks ago"
+    },
+    {
+      "name": "feature/login",
+      "local": true,
+      "remote": "origin/feature/login",
+      "checked_out": true,
+      "ahead": 1,
+      "commits": 3,
+      "last_commit_date": "2026-12-09T08:40:00+01:00",
+      "last_commit": "2 hours ago"
+    }
+  ]
+}
+```
+
+`upstream_gone` is `true` for `local, origin gone`; `ahead`/`behind` compare the local branch with `remote`. `--only-local`, `--older-than` and the other branch filters apply to the JSON list too.
+
 ## exec
 
 Execute an arbitrary command inside every project directory. Use `--` to separate gip flags from the command and its arguments. The command is executed directly, not through a shell: to use pipes, redirections or variables wrap it, e.g. `gip exec -- sh -c 'git log -1 | cat'`.
@@ -373,6 +462,7 @@ OK: 36   Errors: 1   Warnings: 1   Duration: 0.1s
 | `local_path` missing (not cloned yet: `gip pull -a` clones it) | warning |
 | Detached HEAD, or checked-out branch without upstream | warning |
 | A branch listed in `branches` does not exist locally or has no upstream | warning |
+| `default_branch` exists neither locally nor on the remote | warning (error with `--strict`) |
 | `repository` needs credentials gip cannot provide (`--remote` only) | warning |
 | Disabled project with local work: uncommitted changes (untracked files included), stash entries, commits not pushed on the checked-out branch, or a checked-out branch never pushed | warning (error with `--strict`) |
 

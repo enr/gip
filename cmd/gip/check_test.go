@@ -227,3 +227,20 @@ func TestCheck_DisabledProjectWithLocalWork_StrictIsError(t *testing.T) {
 		}
 	}
 }
+
+func TestCheck_DefaultBranch(t *testing.T) {
+	f := newCheckFixture(t)
+	withDefault := func(name, branch string) gipProject {
+		p := checkFixtureProject(name, f.repo, f.origin)
+		p.DefaultBranch = branch
+		return p
+	}
+	f.write(t, withDefault("found", "rel"))
+	res := decodeCheckJSON(t, expectExit(t, exitOK, "-f", f.cfg, "--json", "check"))
+	assertCheckIssue(t, res.Projects[0], "ok", "")
+
+	f.write(t, withDefault("lost", "nope"))
+	res = decodeCheckJSON(t, expectExit(t, exitOK, "-f", f.cfg, "--json", "check"))
+	assertCheckIssue(t, res.Projects[0], "warning", "default_branch nope not found locally or on the remote")
+	expectExit(t, exitFailure, "-f", f.cfg, "--strict", "check")
+}
