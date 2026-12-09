@@ -186,6 +186,15 @@ func TestPrintSummary_NoopAddsDryRunNote(t *testing.T) {
 	}
 }
 
+// checkEnvelopeSummary checks the counts of summaryTracker's projects.
+func checkEnvelopeSummary(t *testing.T, s summaryJSON) {
+	t.Helper()
+	got := [6]int{s.Total, s.OK, s.Errors, s.Skipped, s.SkippedBy[skipMissing], s.SkippedBy[skipFiltered]}
+	if got != [6]int{4, 1, 1, 2, 1, 1} {
+		t.Errorf("summary = %+v", s)
+	}
+}
+
 func TestPrintJSON_Envelope(t *testing.T) {
 	tr, out := summaryTracker(t)
 	tr.printJSON("status", nil)
@@ -204,10 +213,7 @@ func TestPrintJSON_Envelope(t *testing.T) {
 	if got := strings.Join(names, ","); got != "bad,clean,gone,ok" {
 		t.Errorf("projects = %s, want sorted by name: bad,clean,gone,ok", got)
 	}
-	s := env.Summary
-	if s.Total != 4 || s.OK != 1 || s.Errors != 1 || s.Skipped != 2 || s.SkippedBy[skipMissing] != 1 || s.SkippedBy[skipFiltered] != 1 {
-		t.Errorf("summary = %+v", s)
-	}
+	checkEnvelopeSummary(t, env.Summary)
 	if env.Warnings == nil || len(env.Warnings) != 0 {
 		t.Errorf(`warnings = %#v, want [] (never null)`, env.Warnings)
 	}
